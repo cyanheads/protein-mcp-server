@@ -283,8 +283,11 @@ describe('af://{uniprot}', () => {
 
       const err = await reading;
       expect(err).toBeInstanceOf(McpError);
-      expect(err).toMatchObject({ code: JsonRpcErrorCode.Timeout });
-      expect((err as McpError).message).toContain("timed out on the caller's signal");
+      expect(err).toMatchObject({
+        code: JsonRpcErrorCode.Timeout,
+        message:
+          'fetch GET https://uniprot/…?…: Upstream requests for this call ran past the 50 s budget.',
+      });
     });
 
     it('rejects as cancelled, not as a budget Timeout, when the caller cancels mid-lookup', async () => {

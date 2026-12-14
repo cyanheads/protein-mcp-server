@@ -1,8 +1,7 @@
 /**
  * @fileoverview protein_track_ligands — ligand discovery and binding-site
- * analysis. Resolves a ligand name/formula to chemical component IDs, finds PDB
- * entries holding a bound copy of a ligand (each named by title, method, and the
- * polymer entities whose chains carry it), or returns the polymer residues
+ * analysis. Resolves a ligand name/formula to CCD or BIRD IDs, finds PDB
+ * entries containing those ligands, or returns the polymer residues
  * (amino acids or nucleotides) lining a ligand's pocket in a structure (via
  * RCSB `rcsb_target_neighbors`).
  * @module mcp-server/tools/definitions/track-ligands.tool
@@ -53,6 +52,9 @@ function hostEntities(meta: EntryMeta, compId: string) {
  */
 async function zeroHitNotice(rcsb: RcsbService, compId: string, ctx: Context): Promise<string> {
   const named = escapeMarkdownInline(compId);
+  if (compId.startsWith('PRD_')) {
+    return `No experimental PDB entry matches BIRD ID ${named}. Check the ID or resolve a name via find_ligand.`;
+  }
   const chem = await rcsb.getChemComp(compId, ctx).catch((err: unknown) => {
     if (cancelledByCaller(ctx)) throw err;
     ctx.log.warning('Chemical component lookup failed', {
@@ -112,7 +114,10 @@ function bindingSiteMiss(
   }
 
   let message: string;
-  if (held.length === 0) {
+  const bird = compId?.startsWith('PRD_');
+  if (bird) {
+    message = `BIRD ID ${compId} cannot select pocket contacts. ${pdbId} holds ${held.length ? `bound ${held.join(', ')}` : 'no bound non-polymer component'}.`;
+  } else if (held.length === 0) {
     message = `${pdbId} holds no bound non-polymer component${compId ? `, so it holds no ${compId}` : ''}.`;
   } else {
     const outcome = !compId
@@ -127,14 +132,19 @@ function bindingSiteMiss(
   }
 
   const hints: string[] = [];
-  const others = compId ? held.filter((c) => c !== compId) : [];
+  if (bird) {
+    hints.push(
+      'Look up the BIRD ID with structures_with_ligand. Only a non-polymer compId in birdEntities can select contacts for that part of the molecule.',
+    );
+  }
+  const others = compId && !bird ? held.filter((c) => c !== compId) : [];
   if (others.length > 0) {
     const choice = others.length === 1 ? others[0] : `one of ${others.join(', ')}`;
     hints.push(
       `Pass ${choice} as comp_id, or omit comp_id to list every ligand with pocket contacts.`,
     );
   }
-  if (polymerLigands.length > 0) {
+  if (!bird && polymerLigands.length > 0) {
     hints.push(
       `binding_site covers non-polymer ligands only, so a ligand deposited as a polymer chain (${polymerLigands.map((p) => p.entityId).join(', ')}) has no pocket contacts to report.`,
     );
@@ -149,7 +159,7 @@ function bindingSiteMiss(
 
 const chemCompSchema = z
   .object({
-    compId: z.string().describe('Chemical component ID (e.g. STI, HEM).'),
+    compId: z.string().describe('CCD component ID (e.g. STI) or BIRD ID (e.g. PRD_000142).'),
     name: z.string().optional().describe('Chemical name.'),
     formula: z.string().optional().describe('Molecular formula.'),
     formulaWeight: z.number().optional().describe('Formula weight in Da.'),
@@ -159,10 +169,10 @@ const chemCompSchema = z
     depositionCount: z
       .number()
       .describe(
-        'Number of PDB entries holding a bound (non-polymer) copy of this component — the totalCount structures_with_ligand reports for it. Entries where it occurs only as a residue inside a polymer chain or a sugar inside a branched glycan are not counted. Candidates are ranked by this value, most-deposited first.',
+        'Distinct PDB entries matching structures_with_ligand. CCD IDs count bound non-polymer copies only. BIRD IDs count all deposited entity forms together, once per entry.',
       ),
   })
-  .describe('A resolved chemical component (ligand) and its identifiers.');
+  .describe('A resolved CCD component or BIRD molecule and its identifiers.');
 
 const bindingSiteSchema = z
   .object({
@@ -221,7 +231,7 @@ const bindingSiteSchema = z
 
 export const trackLigands = tool('protein_track_ligands', {
   title: 'protein-mcp-server: track ligands',
-  description: `Ligand discovery and binding-site analysis across the PDB. mode "find_ligand" resolves a name or formula to chemical component IDs with metadata (formula, weight, SMILES), ranked by deposition frequency — most-deposited component first, so the top hit is the most common match for the name, not necessarily an exact name-string match. The ranking runs in blocks of max(limit, 25) candidates in RCSB's name-match order: start pages through the ranked blocks (keep limit fixed while paging), and totalCount and candidatesConsidered report how many components matched and how many the page ranked. mode "structures_with_ligand" returns PDB entries holding a bound copy of a ligand (by exact component ID — get the ID from find_ligand first), highest-resolution first, each with its resolution in Å, title, method, and the polymer entities whose chains carry the ligand. This mode and find_ligand's depositionCount count bound copies only: a component present only as a residue inside a polymer chain (e.g. MSE in a selenomethionine protein) or a sugar inside a branched glycan is not counted. mode "binding_site" returns the polymer residues lining a ligand's pocket in a given structure — amino acids, or nucleotides where the ligand binds DNA or RNA — with contact distances, each numbered in both the mmCIF label namespace (asymId, seqId) and the author namespace (authAsymId, authSeqId) used by deposited coordinates and most literature. Binding sites are experimental-only (computed from deposited coordinates; predicted models carry no bound ligands) and cover non-polymer ligands only: a peptide-like ligand deposited as a polymer chain (a BIRD molecule such as cyclosporin A in 1CWA) has none, and a miss names the components and polymer-chain ligands the entry does hold.`,
+  description: `Ligand discovery and binding-site analysis across the PDB. Mode "find_ligand" resolves a name or formula to CCD component IDs or BIRD IDs with metadata (formula, weight, SMILES). It ranks by deposition frequency within blocks of max(limit, 25) matches in RCSB order. The top hit need not be an exact name match. Keep limit fixed while paging with start. Mode "structures_with_ligand" lists matching entries highest-resolution first, with title and method. Both modes count each entry once. CCD IDs match only bound non-polymer copies, excluding residues within polymers and sugars within branched glycans. hostEntities names the polymer entities whose chains carry these copies. BIRD IDs (PRD_*) match polymer, non-polymer and branched entities, listed in birdEntities. Mode "binding_site" returns polymer residues (amino acids or nucleotides) lining a bound non-polymer ligand's pocket, with distances and both label (asymId, seqId) and author (authAsymId, authSeqId) numbering. Only experimental entries have contacts. For a BIRD molecule, only a non-polymer part's CCD compId can select contacts. A miss names the components and polymer-chain ligands present.`,
   annotations: { readOnlyHint: true, openWorldHint: true },
 
   errors: [
@@ -251,7 +261,9 @@ export const trackLigands = tool('protein_track_ligands', {
     comp_id: z
       .string()
       .optional()
-      .describe('Exact chemical component ID (modes structures_with_ligand and binding_site).'),
+      .describe(
+        'Exact CCD component ID (structures_with_ligand and binding_site) or BIRD ID (structures_with_ligand only).',
+      ),
     pdb_id: z.string().optional().describe('PDB entry ID (mode binding_site).'),
     limit: z
       .number()
@@ -277,12 +289,33 @@ export const trackLigands = tool('protein_track_ligands', {
     ligands: z
       .array(chemCompSchema)
       .optional()
-      .describe('Resolved chemical components (find_ligand).'),
+      .describe('Resolved CCD components and BIRD molecules (find_ligand).'),
     structures: z
       .array(
         z
           .object({
-            id: z.string().describe('PDB entry ID holding a bound copy of the ligand.'),
+            id: z.string().describe('PDB entry ID containing the ligand.'),
+            birdEntities: z
+              .array(
+                z
+                  .object({
+                    entityId: z.string().optional().describe('Deposited entity ID when reported.'),
+                    form: z
+                      .enum(['polymer', 'nonpolymer', 'branched'])
+                      .describe('Deposited entity type.'),
+                    compId: z
+                      .string()
+                      .optional()
+                      .describe(
+                        'CCD ID for a non-polymer part, when reported. Selects that part in binding_site.',
+                      ),
+                  })
+                  .describe('One entity of the requested BIRD molecule.'),
+              )
+              .optional()
+              .describe(
+                'Matching BIRD entities in entity-number order. Omitted for CCD searches or when no matching metadata is available.',
+              ),
             resolution: z
               .number()
               .optional()
@@ -314,16 +347,16 @@ export const trackLigands = tool('protein_track_ligands', {
               )
               .optional()
               .describe(
-                "Polymer entities whose author chains carry an instance of the ligand, in entity-number order. The chain assignment is the depositor's, so a ligand at a subunit interface lists only its assigned chain's entity — use mode binding_site for the residues it contacts. Omitted when no polymer chain carries an instance.",
+                "CCD searches only. Polymer entities whose author chains carry the ligand, in entity-number order. A ligand at a subunit interface lists only its assigned chain's entity. Omitted when no polymer chain carries an instance.",
               ),
           })
           .describe(
-            'A PDB entry holding a bound copy of the ligand: its resolution, title, method, and host entities.',
+            'A matching PDB entry with resolution, title, method and entity details when available.',
           ),
       )
       .optional()
       .describe(
-        'PDB entries holding a bound (non-polymer) copy of the ligand, highest-resolution first (structures_with_ligand).',
+        'Distinct PDB entries containing the bound component or BIRD molecule, highest-resolution first (structures_with_ligand).',
       ),
     bindingSites: z
       .array(bindingSiteSchema)
@@ -338,7 +371,7 @@ export const trackLigands = tool('protein_track_ligands', {
       .number()
       .optional()
       .describe(
-        'Total upstream matches before any local narrowing: PDB entries holding a bound (non-polymer) copy of the component (structures_with_ligand), chemical components matching the query (find_ligand), or ligand instances with pocket contacts (binding_site).',
+        'Distinct matching PDB entries (structures_with_ligand), matching CCD or BIRD records (find_ligand), or ligand instances with pocket contacts (binding_site).',
       ),
     candidatesConsidered: z
       .number()
@@ -351,12 +384,12 @@ export const trackLigands = tool('protein_track_ligands', {
       .number()
       .optional()
       .describe('Offset for the next page; absent on the final or past-end page.'),
-    resolvedCompId: z.string().optional().describe('The chemical component ID used to query.'),
+    resolvedCompId: z.string().optional().describe('The CCD or BIRD ID used to query.'),
     notice: z
       .string()
       .optional()
       .describe(
-        'Advisory note: a find_ligand page whose ranked blocks hold fewer candidates than the upstream match count, or whose start is past the end; a structures_with_ligand page that is empty because no entry holds a bound copy of the component (saying whether the ID is a chemical component at all) or because start is past the end; or a binding_site page that leaves instances for a later start or starts past the last instance.',
+        'Advisory note on partial candidate ranking, empty CCD or BIRD searches, remaining contact instances or offsets past the end.',
       ),
   },
 
@@ -486,13 +519,18 @@ export const trackLigands = tool('protein_track_ligands', {
         // preserve input order.
         const ids = result.hits.map((h) => h.id);
         const metaById = new Map<string, EntryMeta>();
-        for (const meta of await rcsb.getEntries(ids, call)) metaById.set(meta.id, meta);
+        const bird = compId.startsWith('PRD_');
+        const entries = bird
+          ? await rcsb.getEntries(ids, call, compId)
+          : await rcsb.getEntries(ids, call);
+        for (const meta of entries) metaById.set(meta.id, meta);
         return ids
           .map((id) => {
             const meta = metaById.get(id.toUpperCase());
-            const hosts = meta ? hostEntities(meta, compId) : [];
+            const hosts = meta && !bird ? hostEntities(meta, compId) : [];
             return {
               id,
+              ...(meta?.birdEntities ? { birdEntities: meta.birdEntities } : {}),
               ...(typeof meta?.resolution === 'number' ? { resolution: meta.resolution } : {}),
               ...(meta?.title ? { title: meta.title } : {}),
               ...(meta?.methods && meta.methods.length > 0
@@ -565,8 +603,13 @@ export const trackLigands = tool('protein_track_ligands', {
           s.title ?? null,
         ].filter(Boolean);
         // A row with nothing past its ID is already in the list above.
-        if (details.length === 0 && !s.hostEntities) continue;
+        if (details.length === 0 && !s.hostEntities && !s.birdEntities) continue;
         lines.push([`- ${s.id}`, ...details].join(' — '));
+        for (const e of s.birdEntities ?? []) {
+          lines.push(
+            `  - BIRD entity${e.entityId ? ` ${e.entityId}` : ''} (${e.form})${e.compId ? ` — CCD ${e.compId}` : ''}`,
+          );
+        }
         for (const h of s.hostEntities ?? []) {
           lines.push(
             `  - host entity ${h.entityId}${h.description ? `: ${h.description}` : ''}${h.organisms ? ` (${h.organisms.join(', ')})` : ''}`,

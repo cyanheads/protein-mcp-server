@@ -77,8 +77,11 @@ describe('pdb://{entry_id} call budget', () => {
 
     const err = await reading;
     expect(err).toBeInstanceOf(McpError);
-    expect(err).toMatchObject({ code: JsonRpcErrorCode.Timeout });
-    expect((err as McpError).message).toContain("timed out on the caller's signal");
+    expect(err).toMatchObject({
+      code: JsonRpcErrorCode.Timeout,
+      message:
+        'fetch POST https://data/…: Upstream requests for this call ran past the 50 s budget.',
+    });
   });
 
   it('rejects as cancelled, not as a budget Timeout, when the caller cancels mid-request', async () => {
@@ -238,6 +241,28 @@ describe('pdb://{entry_id}', () => {
     await expect(
       pdbSummaryResource.handler(params, createMockContext({ uri: new URL('pdb://9zzz') })),
     ).rejects.toMatchObject({ code: JsonRpcErrorCode.NotFound });
+  });
+
+  it('serves ligand weights independently of formulas and strips author chains (#112)', async () => {
+    getEntries.mockResolvedValue([
+      {
+        id: '8AFB',
+        organisms: [],
+        polymerEntities: [],
+        ligands: [
+          { compId: 'MG', formula: 'Mg' },
+          { compId: 'LXD', formulaWeight: 587.739, authAsymIds: ['A'] },
+        ],
+      },
+    ]);
+    const out = await pdbSummaryResource.handler(
+      { entry_id: '8AFB' },
+      createMockContext({ uri: new URL('pdb://8afb') }),
+    );
+    expect(pdbSummaryResource.output!.parse(out).ligands).toEqual([
+      { compId: 'MG', formula: 'Mg' },
+      { compId: 'LXD', formulaWeight: 587.739 },
+    ]);
   });
 
   it('tolerates a sparse entry — omits unknown optionals, keeps required arrays', async () => {

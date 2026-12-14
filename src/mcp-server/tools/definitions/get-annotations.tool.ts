@@ -19,6 +19,7 @@ import { withCallBudget } from '@/services/shared/call-budget.js';
 import {
   canonicalAccessionOf,
   isUniProtAccession,
+  isUniProtEntryName,
   isUniProtIsoform,
 } from '@/services/shared/identifiers.js';
 import type {
@@ -27,7 +28,11 @@ import type {
   SequenceFeature,
   UniProtEntry,
 } from '@/services/uniprot/uniprot-service.js';
-import { getUniProtService, mergedAccessionNotice } from '@/services/uniprot/uniprot-service.js';
+import {
+  getUniProtService,
+  inactiveAccessionError,
+  mergedAccessionNotice,
+} from '@/services/uniprot/uniprot-service.js';
 import { attributionSchema, renderAttribution } from './_schemas.js';
 
 const featureSchema = z
@@ -140,7 +145,7 @@ type AnnotationAmbiguity = z.infer<typeof ambiguitySchema>;
 
 export const getAnnotations = tool('protein_get_annotations', {
   title: 'protein-mcp-server: get annotations',
-  description: `Sequence and functional annotation for a protein: UniProt positional features (domains, binding and active sites, PTMs including cross-links and lipidation, topology, DNA binding, processing products such as chains and signal peptides, mutagenesis), natural variants, and InterPro domain/family memberships (Pfam, PROSITE, …) with GO terms. Provide a canonical UniProt accession directly, or a PDB ID — it is resolved to its UniProt accession via the structure's sequence cross-reference. A multi-chain PDB entry can map to several accessions; the default pick is deterministic (lowest author chain ID) and the alternatives are listed in "ambiguity" — pass "chain" to select a specific one. An accession UniProt merged into another entry answers for that successor with a notice; a demerged or deleted one fails with its replacement accessions. Use "include" to scope which annotation classes are fetched. Every response carries an "attribution" block with the upstream data licenses and citations.`,
+  description: `Sequence and functional annotation for a protein: UniProt positional features (domains, binding and active sites, PTMs including cross-links and lipidation, topology, DNA binding, processing products such as chains and signal peptides, mutagenesis), natural variants, and InterPro domain/family memberships (Pfam, PROSITE, …) with GO terms. Provide a canonical UniProt accession, a UniProtKB entry name (HBA_HUMAN), or a PDB ID — it is resolved to its UniProt accession via the structure's sequence cross-reference. A multi-chain PDB entry can map to several accessions; the default pick is deterministic (lowest author chain ID) and the alternatives are listed in "ambiguity" — pass "chain" to select a specific one. An accession UniProt merged into another entry answers for that successor with a notice; a demerged or deleted one fails with its replacement accessions. Use "include" to scope which annotation classes are fetched. Every response carries an "attribution" block with the upstream data licenses and citations.`,
   annotations: { readOnlyHint: true, openWorldHint: true },
 
   errors: [
@@ -154,16 +159,16 @@ export const getAnnotations = tool('protein_get_annotations', {
     {
       reason: 'invalid_accession',
       code: JsonRpcErrorCode.InvalidParams,
-      when: 'The supplied uniprot value is not a canonical UniProt accession: malformed, or an isoform accession (e.g. P04637-2), which UniProt does not annotate apart from its canonical entry.',
+      when: 'The supplied uniprot value is neither a canonical accession nor a UniProtKB entry name. Isoforms (e.g. P04637-2) share the canonical entry’s annotations.',
       recovery:
-        'Pass a canonical UniProt accession in its 6- or 10-character form (e.g. P69905, A0A024R161) — for an isoform, the accession before its dash — or supply pdb_id instead.',
+        'Pass a canonical UniProt accession in its 6- or 10-character form (e.g. P69905, A0A024R161) — for an isoform, the accession before its dash — or a UniProtKB entry name (HBA_HUMAN), or supply pdb_id instead.',
     },
     {
       reason: 'accession_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'UniProtKB has no entry for a well-formed accession: it was never assigned.',
+      when: 'UniProtKB has no entry for the supplied accession or entry name.',
       recovery:
-        'Check the accession for a typo, or supply pdb_id for a structure of the protein instead.',
+        'Check the accession or entry name for a typo, or supply pdb_id for a structure of the protein instead.',
     },
     {
       reason: 'inactive_accession',
@@ -194,7 +199,7 @@ export const getAnnotations = tool('protein_get_annotations', {
       .string()
       .optional()
       .describe(
-        'Canonical UniProt accession (e.g. P69905). Isoform accessions (e.g. P04637-2) are rejected; UniProt annotates the canonical entry. Takes precedence over pdb_id.',
+        'Canonical UniProt accession (e.g. P69905) or UniProtKB entry name (e.g. HBA_HUMAN). Trimmed and case-insensitive. Isoform accessions (e.g. P04637-2) are rejected; UniProt annotates the canonical entry. Takes precedence over pdb_id.',
       ),
     pdb_id: z
       .string()
@@ -325,7 +330,7 @@ export const getAnnotations = tool('protein_get_annotations', {
         `"${requested}" is an isoform of ${canonical}; UniProt annotates the canonical entry, so pass ${canonical}.`,
       );
     }
-    if (requested && !isUniProtAccession(requested)) {
+    if (requested && !isUniProtAccession(requested) && !isUniProtEntryName(requested)) {
       throw ctx.fail('invalid_accession', `"${requested}" is not a valid UniProt accession.`);
     }
 
@@ -342,7 +347,17 @@ export const getAnnotations = tool('protein_get_annotations', {
         let resolvedFrom: string | undefined;
         let ambiguity: AnnotationAmbiguity | undefined;
 
-        if (!accession && input.pdb_id) {
+        // InterPro can return an empty membership list for a live entry name.
+        // Resolve it before starting either accession-keyed read.
+        if (accession && isUniProtEntryName(accession)) {
+          const status = await getUniProtService().resolveAccession(accession, call);
+          if (status.kind === 'unknown')
+            throw ctx.fail('accession_not_found', `UniProtKB has no entry named ${accession}.`, {
+              entryName: accession,
+            });
+          if (status.kind === 'inactive') throw inactiveAccessionError(status);
+          accession = status.kind === 'merged' ? status.successor : status.accession;
+        } else if (!accession && input.pdb_id) {
           const entities = await getRcsbService().resolveUniprotEntities(input.pdb_id, call);
           resolvedFrom = input.pdb_id.toUpperCase();
           const chain = input.chain?.trim();

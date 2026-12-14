@@ -27,7 +27,7 @@ const AF_ENTRY_RE = new RegExp(`^AF-(${UNIPROT_BODY}(?:${ISOFORM_SUFFIX})?)-F\\d
  * UniProtKB entry name pattern: `<mnemonic or accession>_<species code>` (HBA_HUMAN,
  * A0A023GPI8_CANAL). Applied only after {@link isUniProtEntryName}'s length check.
  */
-const ENTRY_NAME_RE = /^[A-Z0-9]{1,10}_[A-Z0-9]{1,5}$/i;
+const ENTRY_NAME_RE = new RegExp(`^(?:[A-Z0-9]{2,5}|${UNIPROT_BODY})_[A-Z0-9]{2,5}$`, 'i');
 
 /** Longest UniProtKB entry name: a 10-character accession, `_`, a 5-character species code. */
 const MAX_ENTRY_NAME_LENGTH = 16;

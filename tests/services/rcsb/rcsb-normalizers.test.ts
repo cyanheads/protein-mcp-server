@@ -84,6 +84,119 @@ describe('RcsbService.getEntries', () => {
     expect(fetchJsonMock).not.toHaveBeenCalled();
   });
 
+  it('keeps mixed BIRD deposits out of ordinary entry and ligand metadata', async () => {
+    fetchJsonMock.mockResolvedValue(
+      gql({
+        entries: [
+          {
+            rcsb_id: '1PFE',
+            polymer_entities: [
+              {
+                rcsb_id: '1PFE_2',
+                rcsb_polymer_entity_container_identifiers: { prd_id: 'PRD_000491' },
+              },
+            ],
+            nonpolymer_entities: [
+              {
+                rcsb_id: '1PFE_4',
+                rcsb_nonpolymer_entity_container_identifiers: {
+                  prd_id: 'PRD_000491',
+                  nonpolymer_comp_id: 'QUI',
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(await service().getEntries(['1PFE'], createMockContext())).toEqual([
+      {
+        id: '1PFE',
+        organisms: [],
+        polymerEntities: [{ entityId: '1PFE_2' }],
+        ligands: [{ compId: 'QUI' }],
+      },
+    ]);
+  });
+
+  it('matches all BIRD entity forms in numeric order, retaining partial metadata (#108)', async () => {
+    fetchJsonMock.mockResolvedValue(
+      gql({
+        entries: [
+          {
+            rcsb_id: '1PFE',
+            polymer_entities: [
+              {
+                rcsb_id: '1PFE_2',
+                rcsb_polymer_entity_container_identifiers: { prd_id: 'PRD_000491' },
+              },
+              { rcsb_id: '1PFE_1', rcsb_polymer_entity_container_identifiers: { prd_id: null } },
+            ],
+            nonpolymer_entities: [
+              {
+                rcsb_id: '1PFE_4',
+                rcsb_nonpolymer_entity_container_identifiers: {
+                  prd_id: 'PRD_000491',
+                  nonpolymer_comp_id: 'QUI',
+                },
+              },
+              {
+                rcsb_id: '1PFE_3',
+                rcsb_nonpolymer_entity_container_identifiers: { nonpolymer_comp_id: 'CL' },
+              },
+            ],
+          },
+          {
+            rcsb_id: 'TEST',
+            branched_entities: [
+              {
+                rcsb_id: 'TEST_1',
+                rcsb_branched_entity_container_identifiers: { prd_id: 'PRD_900001' },
+              },
+              {
+                rcsb_id: 'TEST_10',
+                rcsb_branched_entity_container_identifiers: { prd_id: 'PRD_000491' },
+              },
+            ],
+            nonpolymer_entities: [
+              {
+                rcsb_id: 'TEST_2',
+                rcsb_nonpolymer_entity_container_identifiers: { prd_id: 'PRD_000491' },
+              },
+              {
+                rcsb_nonpolymer_entity_container_identifiers: {
+                  prd_id: 'PRD_000491',
+                  nonpolymer_comp_id: 'QUI',
+                },
+              },
+            ],
+          },
+          { rcsb_id: 'MISS', branched_entities: null },
+        ],
+      }),
+    );
+    const [mixed, sparse, missing] = await service().getEntries(
+      ['1PFE', 'TEST', 'MISS'],
+      createMockContext(),
+      'PRD_000491',
+    );
+    expect(mixed?.birdEntities).toEqual([
+      { entityId: '1PFE_2', form: 'polymer' },
+      { entityId: '1PFE_4', form: 'nonpolymer', compId: 'QUI' },
+    ]);
+    expect(sparse?.birdEntities).toEqual([
+      { entityId: 'TEST_2', form: 'nonpolymer' },
+      { entityId: 'TEST_10', form: 'branched' },
+      { form: 'nonpolymer', compId: 'QUI' },
+    ]);
+    expect(missing).not.toHaveProperty('birdEntities');
+    expect(fetchJsonMock).toHaveBeenCalledTimes(1);
+    const opts = fetchJsonMock.mock.calls[0]?.[2] as { body: string };
+    const { query } = JSON.parse(opts.body);
+    expect(query).toContain('branched_entities');
+    expect(query.split('prd_id')).toHaveLength(4);
+  });
+
   it('normalizes entry metadata, dedupes organisms, and keeps ligands', async () => {
     fetchJsonMock.mockResolvedValue(gql({ entries: [ENTRY_4HHB] }));
     const [meta] = await service().getEntries(['4hhb'], createMockContext());
@@ -115,6 +228,68 @@ describe('RcsbService.getEntries', () => {
     fetchJsonMock.mockResolvedValue(gql({ entries: [ENTRY_4HHB] }));
     const [meta] = await service().getEntries(['4HHB'], createMockContext());
     expect(meta).not.toHaveProperty('computedModelProvider');
+  });
+
+  it('keeps a formula without a reported weight and omits missing ligand details', async () => {
+    fetchJsonMock.mockResolvedValue(
+      gql({
+        entries: [
+          {
+            rcsb_id: '8AFB',
+            nonpolymer_entities: [
+              {
+                rcsb_nonpolymer_entity_container_identifiers: { nonpolymer_comp_id: 'MG' },
+                nonpolymer_comp: { chem_comp: { formula: 'Mg', formula_weight: null } },
+              },
+              {
+                rcsb_nonpolymer_entity_container_identifiers: { nonpolymer_comp_id: 'LXD' },
+                nonpolymer_comp: null,
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    const [meta] = await service().getEntries(['8AFB'], createMockContext());
+    expect(meta?.ligands).toEqual([{ compId: 'MG', formula: 'Mg' }, { compId: 'LXD' }]);
+  });
+
+  it('selects formula weights in one entry batch and preserves numeric zero without a formula (#112)', async () => {
+    fetchJsonMock.mockResolvedValue(
+      gql({
+        entries: [
+          {
+            rcsb_id: '8AFB',
+            nonpolymer_entities: [
+              {
+                rcsb_id: '8AFB_4',
+                rcsb_nonpolymer_entity_container_identifiers: { nonpolymer_comp_id: 'LXD' },
+                nonpolymer_comp: {
+                  chem_comp: { formula: 'C30 H37 N9 O2 S', formula_weight: 587.739 },
+                },
+              },
+              {
+                rcsb_id: '8AFB_3',
+                rcsb_nonpolymer_entity_container_identifiers: { nonpolymer_comp_id: 'MG' },
+                nonpolymer_comp: { chem_comp: { formula_weight: 0 } },
+              },
+            ],
+          },
+          { rcsb_id: '1CRN' },
+        ],
+      }),
+    );
+    const [entry, empty] = await service().getEntries(['8AFB', '1CRN'], createMockContext());
+    expect(fetchJsonMock).toHaveBeenCalledTimes(1);
+    const opts = fetchJsonMock.mock.calls[0]?.[2] as { body: string };
+    const { query, variables } = JSON.parse(opts.body);
+    expect(variables.ids).toEqual(['8AFB', '1CRN']);
+    expect(query).toContain('nonpolymer_comp { chem_comp { name formula formula_weight } }');
+    expect(entry?.ligands).toEqual([
+      { compId: 'MG', formulaWeight: 0 },
+      { compId: 'LXD', formula: 'C30 H37 N9 O2 S', formulaWeight: 587.739 },
+    ]);
+    expect(empty?.ligands).toEqual([]);
   });
 
   it('reads the modelling provider off a computed structure model', async () => {
@@ -1928,6 +2103,47 @@ describe('RcsbService search helpers', () => {
     expect(queries).toEqual([bound, bound]);
   });
 
+  it('counts and pages distinct BIRD entries with the same three-way OR (#108)', async () => {
+    fetchJsonMock.mockResolvedValue({ total_count: 18, result_set: [] });
+    expect(await service().countEntriesWithLigand('PRD_000491', createMockContext())).toBe(18);
+    await service().searchByLigand(' prd_000491 ', { start: 1, limit: 100 }, createMockContext());
+    expect(fetchJsonMock).toHaveBeenCalledTimes(2);
+    for (const [i, call] of fetchJsonMock.mock.calls.entries()) {
+      const body = JSON.parse((call[2] as { body: string }).body);
+      expect(body.return_type).toBe('entry');
+      expect(body.request_options.results_content_type).toEqual(['experimental']);
+      expect(body.request_options.paginate).toEqual(
+        i === 0 ? { start: 0, rows: 0 } : { start: 1, rows: 100 },
+      );
+      expect(body.query).toEqual({
+        type: 'group',
+        logical_operator: 'or',
+        nodes: ['polymer', 'nonpolymer', 'branched'].map((form) => ({
+          type: 'terminal',
+          service: 'text',
+          parameters: {
+            attribute: `rcsb_${form}_entity_container_identifiers.prd_id`,
+            operator: 'exact_match',
+            value: 'PRD_000491',
+          },
+        })),
+      });
+    }
+  });
+
+  it.each([undefined, null, '18', -1, 0.5])(
+    'rejects invalid deposition total %s rather than treating unknown counts as zero (#108)',
+    async (total_count) => {
+      fetchJsonMock.mockResolvedValue({ total_count, result_set: [] });
+      for (const read of [
+        () => service().countEntriesWithLigand('PRD_000491', createMockContext()),
+        () => service().searchByLigand('PRD_000491', {}, createMockContext()),
+      ]) {
+        await expect(read()).rejects.toMatchObject({ code: JsonRpcErrorCode.InternalError });
+      }
+    },
+  );
+
   it('findChemComps returns the hit identifiers with the upstream total (#67)', async () => {
     // Live "ATP" name/synonym search: seven components, all within one page.
     fetchJsonMock.mockResolvedValue({
@@ -2203,6 +2419,17 @@ describe('RcsbService.findChemComps — formula vs name routing (#50)', () => {
         'rcsb_chem_comp_synonyms.name',
       ]);
       expect(q.nodes?.every((n) => n.service === 'text_chem')).toBe(true);
+    },
+  );
+
+  it.each(['heme', 'C29H31N7O'])(
+    'rejects an unknown match count for %s without a name-search retry (#108)',
+    async (query) => {
+      fetchJsonMock.mockResolvedValueOnce({ result_set: [] });
+      await expect(
+        service().findChemComps(query, { start: 0, limit: 25 }, createMockContext()),
+      ).rejects.toMatchObject({ code: JsonRpcErrorCode.InternalError });
+      expect(fetchJsonMock).toHaveBeenCalledTimes(1);
     },
   );
 

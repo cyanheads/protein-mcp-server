@@ -663,6 +663,41 @@ describe('UniProtService.resolveAccession', () => {
     expect(http.calls).toHaveLength(2);
   });
 
+  it('accepts a canonical accession returned directly for a name', async () => {
+    http.route({
+      match: on('uniprot.test', '/uniprotkb/HBA_HUMAN'),
+      respond: () => Response.json({ primaryAccession: 'P69905' }),
+    });
+    expect(await service().resolveAccession('HBA_HUMAN', createMockContext())).toEqual({
+      kind: 'active',
+      accession: 'P69905',
+    });
+  });
+
+  it('rejects a name redirect to an isoform without a canonical key', async () => {
+    http.route({
+      match: on('uniprot.test', '/uniprotkb/P53_HUMAN'),
+      respond: () =>
+        new Response(null, { status: 303, headers: { location: '/uniprotkb/P04637-2' } }),
+    });
+    await expect(
+      service().resolveAccession('P53_HUMAN', createMockContext()),
+    ).rejects.toMatchObject({ code: JsonRpcErrorCode.ServiceUnavailable });
+  });
+
+  it.each([{}, { primaryAccession: 'HBA_HUMAN' }, { primaryAccession: 'P69905-2' }])(
+    'rejects a name response lacking a canonical accession (%j)',
+    async (body) => {
+      http.route({
+        match: on('uniprot.test', '/uniprotkb/HBA_HUMAN'),
+        respond: () => Response.json(body),
+      });
+      await expect(
+        service().resolveAccession('HBA_HUMAN', createMockContext()),
+      ).rejects.toMatchObject({ code: JsonRpcErrorCode.ServiceUnavailable });
+    },
+  );
+
   it('classifies an entry name UniProt does not know as unknown, under the name as sent', async () => {
     http.route({ match: on('uniprot.test', '/uniprotkb/NOSUCH_HUMAN'), respond: NOT_FOUND });
     expect(await service().resolveAccession('nosuch_human', createMockContext())).toEqual({

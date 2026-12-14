@@ -1581,11 +1581,13 @@ describe('protein_analyze_collection under the 50 s call budget, through the rea
 
     const result = (await pending) as Result;
     expect(result.isError).toBe(true);
+    const message =
+      'fetch POST https://search.test/…: Upstream requests for this call ran past the 50 s budget.';
     expect(result.structuredContent.error).toMatchObject({
       code: JsonRpcErrorCode.Timeout,
-      message: expect.stringContaining("timed out on the caller's signal"),
+      message,
     });
-    expect(textOf(result)).toContain("timed out on the caller's signal");
+    expect(textOf(result)).toContain(message);
     // The budget stops the call through a derived signal; the caller's stays live.
     expect(caller.signal.aborted).toBe(false);
     expect(vi.getTimerCount()).toBe(0);

@@ -22,7 +22,11 @@ import {
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import type { ServerConfig } from '@/config/server-config.js';
 import { fetchJson } from '../shared/http.js';
-import { isPredictionAccession, isUniProtEntryName } from '../shared/identifiers.js';
+import {
+  isPredictionAccession,
+  isUniProtAccession,
+  isUniProtEntryName,
+} from '../shared/identifiers.js';
 
 /** Which annotation classes to fetch. */
 export type AnnotationInclude = 'features' | 'domains' | 'variants' | 'all';
@@ -237,9 +241,9 @@ export class UniProtService {
    * UniProt's verdict on an accession from one accession-only request; an entry
    * name (`HBA_HUMAN`) resolves to its entry's accession as `active`. Never
    * throws for an inactive or unknown accession — those are verdicts — so a
-   * per-ID batch can report them row by row. For surfaces backed by another
-   * provider, call it only after that provider misses or answers for a
-   * different accession.
+   * per-ID batch can report them row by row. Resolve entry names before
+   * accession-keyed reads. For an accession, check only after a provider
+   * misses or answers for a different accession.
    */
   async resolveAccession(accession: string, ctx: Context): Promise<AccessionStatus> {
     const answer = await this.request(
@@ -426,6 +430,13 @@ export class UniProtService {
         replacements: why?.mergeDemergeTo ?? [],
       };
     }
+    // Only an accession can serve as its own key when a field-selected reply omits it.
+    if (
+      isUniProtEntryName(requested) &&
+      (!raw.primaryAccession || !isUniProtAccession(raw.primaryAccession))
+    ) {
+      throw serviceUnavailable(`UniProt returned no canonical accession for ${requested}.`);
+    }
     return { kind: 'active', accession: raw.primaryAccession?.toUpperCase() ?? requested, raw };
   }
 
@@ -444,7 +455,10 @@ export class UniProtService {
       typeof location === 'string'
         ? /\/uniprotkb\/([^/]+)$/.exec(URL.parse(location, this.uniprotBase)?.pathname ?? '')?.[1]
         : undefined;
-    if (!target || !isPredictionAccession(target)) {
+    const isValidTarget = isUniProtEntryName(requested)
+      ? isUniProtAccession
+      : isPredictionAccession;
+    if (!target || !isValidTarget(target)) {
       throw serviceUnavailable(
         `UniProt answered ${requested} with a redirect that names no UniProtKB entry.`,
       );

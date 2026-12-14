@@ -1839,8 +1839,10 @@ describe('protein_search_structures sequence search over both universes (#96)', 
         expect(settled).toBe(true);
         const result = await pending;
         expect(result.isError).toBe(true);
-        expect(result.structuredContent.error?.code).toBe(-32004);
-        expect(allText(result)).toMatch(/timed out/);
+        const message =
+          'fetch POST https://search.test/…: The per-universe sequence searches ran past their 35 s deadline.';
+        expect(result.structuredContent.error).toMatchObject({ code: -32004, message });
+        expect(allText(result)).toContain(message);
         expect(getEntries).not.toHaveBeenCalled();
       });
     });

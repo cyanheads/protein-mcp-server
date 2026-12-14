@@ -11,7 +11,8 @@
  * mapping for them when the federated summary lacks them (canonical accessions
  * only), and otherwise ranks the remaining models on one lDDT-scale confidence,
  * with a notice when that check failed. predicted and best_available take
- * canonical and isoform accessions and AlphaFold DB entry IDs; after a model
+ * UniProtKB entry names (resolved first), canonical and isoform accessions
+ * and AlphaFold DB entry IDs. After a model
  * provider misses, UniProt decides what the accession is now
  * (a merge resolves to the successor with a notice, a demerged or deleted
  * accession fails its row). IDs are trimmed and de-duplicated before the batch
@@ -62,9 +63,11 @@ import {
   accessionOfAlphaFoldEntryId,
   canonicalAccessionOf,
   isAlphaFoldEntryId,
+  isComputedModelId,
   isPdbId,
   isPredictionAccession,
   isUniProtAccession,
+  isUniProtEntryName,
   isUniProtIsoform,
 } from '@/services/shared/identifiers.js';
 import { TextBudget } from '@/services/shared/text-budget.js';
@@ -239,23 +242,23 @@ type StructureRecord = z.infer<typeof structureRecordSchema>;
 
 export const getStructure = tool('protein_get_structure', {
   title: 'protein-mcp-server: get structure',
-  description: `Fetch structures with metadata and coordinate-file URLs. source "experimental" takes PDB entry IDs, and also resolves the computed-model IDs protein_search_structures returns (AF_*/MA_*), which come back marked source "predicted" with their modelling provider; "predicted" takes UniProt accessions, isoform accessions (P04637-2), or AlphaFold DB entry IDs (AF-P04637-2-F1) (AlphaFold, with pLDDT/PAE confidence); "best_available" takes the same identifiers, an entry ID reduced to its accession, and returns the top federated model — the PDB entry with the widest UniProt coverage, ties going to the finest resolution (coverage measures the mapped span, so the pick can be an engineered mutant over the wild-type entry), else the model with the highest confidence on the lDDT scale (pLDDT/100 or QMEANDisCo), unscored models last, which can include an experimental model outside the PDB such as a SASBDB fit; best_available records carry coverage and the UniProt span. Under predicted and best_available, a UniProt accession merged into another entry resolves to its successor's model with a notice naming the merge, and a demerged or deleted accession lands in failed[] with its replacements. Records fetched under source "experimental", computed models included, also carry polymer entities with both chain namespaces (labelAsymIds for protein_compare_structures, authAsymIds for protein_get_annotations; each lists an entity's first ${CHAIN_LIST_CAP} chains beside its chainCount, or every chain with all_chains), bound ligands, molecular weight, and release date. Resolves up to the configured batch cap per call with per-ID partial success: IDs are trimmed and repeats looked up once, missed IDs are listed in failed[] with their reasons, and IDs beyond the cap are listed in ignored, never looked up. Upstream lookups share one time budget per call; under predicted and best_available, an ID not finished within it, or whose upstream lookup failed, lands in failed[] with a reason to re-call it. Set include_coords to inline coordinate text, held to ${COORDS_WINDOW} characters per response on both surfaces: a lone selected file arrives in ${COORDS_WINDOW}-character windows, each giving coordinatesNextOffset to pass back as coords_offset; several selected files inline whole when they total ${COORDS_WINDOW} characters or fewer, and otherwise overflow lists each file's length — re-call with sections naming one structure to page through its file. coordinateUrls always link the complete files.`,
+  description: `Fetch structures with metadata and coordinate-file URLs. source "experimental" takes PDB entry IDs, and also resolves the computed-model IDs protein_search_structures returns (AF_*/MA_*), which come back marked source "predicted" with their modelling provider; "predicted" takes UniProtKB entry names (HBA_HUMAN), UniProt accessions, isoform accessions (P04637-2), or AlphaFold DB entry IDs (AF-P04637-2-F1) (AlphaFold, with pLDDT/PAE confidence); "best_available" takes the same identifiers, an entry ID reduced to its accession, and returns the top federated model — the PDB entry with the widest UniProt coverage, ties going to the finest resolution (coverage measures the mapped span, so the pick can be an engineered mutant over the wild-type entry), else the model with the highest confidence on the lDDT scale (pLDDT/100 or QMEANDisCo), unscored models last, which can include an experimental model outside the PDB such as a SASBDB fit; best_available records carry coverage and the UniProt span. With source omitted, a batch of UniProtKB entry names alone uses best_available, otherwise experimental. Under predicted and best_available, a UniProt accession merged into another entry resolves to its successor's model with a notice naming the merge, and a demerged or deleted accession lands in failed[] with its replacements. Records fetched under source "experimental", computed models included, also carry polymer entities with both chain namespaces (labelAsymIds for protein_compare_structures, authAsymIds for protein_get_annotations; each lists an entity's first ${CHAIN_LIST_CAP} chains beside its chainCount, or every chain with all_chains), bound ligands, molecular weight, and release date. Resolves up to the configured batch cap per call with per-ID partial success: IDs are trimmed and repeats looked up once, missed IDs are listed in failed[] with their reasons, and IDs beyond the cap are listed in ignored, never looked up. Upstream lookups share one time budget per call; under predicted and best_available, an ID not finished within it, or whose upstream lookup failed, lands in failed[] with a reason to re-call it. Set include_coords to inline coordinate text, held to ${COORDS_WINDOW} characters per response on both surfaces: a lone selected file arrives in ${COORDS_WINDOW}-character windows, each giving coordinatesNextOffset to pass back as coords_offset; several selected files inline whole when they total ${COORDS_WINDOW} characters or fewer, and otherwise overflow lists each file's length — re-call with sections naming one structure to page through its file. coordinateUrls always link the complete files.`,
   annotations: { readOnlyHint: true, openWorldHint: true },
 
   errors: [
     {
       reason: 'mixed_id_types',
       code: JsonRpcErrorCode.InvalidParams,
-      when: 'The batch mixes PDB IDs and UniProt accessions under a single source that cannot serve both.',
+      when: 'An experimental lookup includes a UniProt accession or a predicted or best_available lookup includes a PDB ID.',
       recovery:
-        'Split the call by source: PDB IDs with source experimental, UniProt accessions with source predicted or best_available.',
+        'Split the call by source: PDB IDs with source experimental, UniProt accessions or entry names with source predicted or best_available.',
     },
     {
       reason: 'all_failed',
       code: JsonRpcErrorCode.NotFound,
       when: 'No processed ID resolved to a structure, and at least one has none: no record, a malformed ID, or an inactive or unknown accession. data.failed carries each ID with its reason.',
       recovery:
-        'Verify ID formats against the per-ID reasons in data.failed (PDB IDs are 4 characters; UniProt accessions match the standard pattern, with an optional isoform suffix such as -2), retry an inactive accession with a replacement its reason names, or locate IDs via protein_search_structures.',
+        'Verify ID formats against the per-ID reasons in data.failed. Use a four-character PDB ID (4HHB) or its extended form (PDB_00004HHB). For predicted or best_available, use a UniProt accession (6 or 10 characters, optionally followed by an isoform suffix such as -2), a UniProtKB entry name (HBA_HUMAN), or an AlphaFold DB entry ID (AF-P69905-F1). Retry an inactive accession with a listed replacement, or locate IDs via protein_search_structures.',
     },
     {
       reason: 'upstream_unavailable',
@@ -279,13 +282,13 @@ export const getStructure = tool('protein_get_structure', {
       .array(z.string().min(1))
       .min(1)
       .describe(
-        'PDB entry IDs or computed-model IDs such as AF_AFP69905F1 (source experimental); UniProt accessions, isoform accessions such as P04637-2, or AlphaFold DB entry IDs such as AF-P04637-2-F1 (predicted / best_available). Trimmed, and a repeat (case-insensitive) is looked up once.',
+        'PDB entry IDs (4HHB or PDB_00004HHB) or computed-model IDs such as AF_AFP69905F1 (source experimental); UniProtKB entry names such as HBA_HUMAN, UniProt accessions, isoform accessions such as P04637-2, or AlphaFold DB entry IDs such as AF-P04637-2-F1 (predicted / best_available). Trimmed, and a repeat (case-insensitive) is looked up once.',
       ),
     source: z
       .enum(['experimental', 'predicted', 'best_available'])
-      .default('experimental')
+      .optional()
       .describe(
-        'Where to fetch: experimental (PDB), predicted (AlphaFold), or best_available (federated pick).',
+        'Where to fetch: experimental (RCSB), predicted (AlphaFold), or best_available (federated pick). Omit for best_available when every ID within the batch cap is a UniProtKB entry name, otherwise experimental.',
       ),
     include_coords: z
       .boolean()
@@ -416,7 +419,9 @@ export const getStructure = tool('protein_get_structure', {
       );
     }
 
-    if (input.source === 'experimental') {
+    const source =
+      input.source ?? (ids.every(isStructureEntryName) ? 'best_available' : 'experimental');
+    if (source === 'experimental') {
       if (ids.some((id) => isPredictionAccession(id) && !isPdbId(id))) {
         throw ctx.fail(
           'mixed_id_types',
@@ -426,7 +431,7 @@ export const getStructure = tool('protein_get_structure', {
     } else if (ids.some((id) => isPdbId(id) && !isUniProtAccession(id))) {
       throw ctx.fail(
         'mixed_id_types',
-        `source ${input.source} expects UniProt accessions, but PDB IDs were present.`,
+        `source ${source} expects UniProt identifiers or AlphaFold DB entry IDs, but PDB IDs were present.`,
       );
     }
 
@@ -436,9 +441,9 @@ export const getStructure = tool('protein_get_structure', {
     // `ctx` stays the caller's for failures and enrichment.
     const { structures, failed, inlined } = await withCallBudget(ctx, async (call) => {
       const resolution =
-        input.source === 'experimental'
+        source === 'experimental'
           ? await fetchExperimental(ids, input.all_chains, cfg.fanoutConcurrency, call)
-          : await fetchPredictedOrBest(ids, input.source, cfg.fanoutConcurrency, call);
+          : await fetchPredictedOrBest(ids, source, cfg.fanoutConcurrency, call);
 
       if (resolution.structures.length === 0) {
         const rows = resolution.failed.map((f) => `${f.id}: ${f.reason}`).join(' ');
@@ -583,6 +588,7 @@ export const getStructure = tool('protein_get_structure', {
         lines.push('**Ligands:**');
         for (const l of s.ligands) {
           const parts = [l.name, l.formula].filter(Boolean);
+          if (l.formulaWeight !== undefined) parts.push(`${l.formulaWeight} Da`);
           lines.push(`- **${l.compId}**${parts.length > 0 ? ` — ${parts.join(' · ')}` : ''}`);
         }
       }
@@ -664,6 +670,11 @@ function dedupeIds(raw: readonly string[]): { repeated: string[]; unique: string
   return { unique: [...first.values()], repeated: [...repeated] };
 }
 
+/** RCSB computed IDs and numbered polymer entities own their underscore forms. */
+function isStructureEntryName(id: string): boolean {
+  return isUniProtEntryName(id) && !isComputedModelId(id) && !/^[0-9][a-z0-9]{3}_\d+$/i.test(id);
+}
+
 async function fetchExperimental(
   ids: string[],
   allChains: boolean,
@@ -680,9 +691,20 @@ async function fetchExperimental(
   // "4 entities in 36ZA" per structure whose chain lists the cap cut.
   const chainCapped: string[] = [];
   for (const id of ids) {
-    const meta = byId.get(id.toUpperCase());
+    // RCSB returns a legacy entry's short key even for its extended PDB ID.
+    const key = id.toUpperCase();
+    const meta =
+      byId.get(key) ??
+      (key.length === 12 && key.startsWith('PDB_0000') && isPdbId(key.slice(8))
+        ? byId.get(key.slice(8))
+        : undefined);
     if (!meta) {
-      failed.push({ id, reason: 'No PDB entry found for this ID.' });
+      failed.push({
+        id,
+        reason: isStructureEntryName(id)
+          ? 'No RCSB entry found. For a UniProtKB entry name, use source predicted or best_available.'
+          : 'No PDB entry found for this ID.',
+      });
       continue;
     }
     // RCSB serves computed structure models (AF_* / MA_*) from the same entry
@@ -795,7 +817,7 @@ function alphaFoldCoordinateUrls(model: AlphaFoldModel): CoordinateUrls {
  * accession the model providers simply do not cover.
  */
 const MALFORMED_ACCESSION =
-  'Not a UniProt accession — predicted and best_available are keyed by UniProt accession (e.g. P69905), isoform accession (e.g. P04637-2), or AlphaFold DB entry ID (e.g. AF-P69905-F1).';
+  'Not a UniProt accession or supported identifier. Use a UniProt accession (P69905), isoform accession (P04637-2), entry name (HBA_HUMAN), or AlphaFold DB entry ID (AF-P69905-F1).';
 
 /** Per-ID failure reason for an ID the call's time budget stopped before it resolved. */
 const BUDGET_STOPPED =
@@ -830,17 +852,39 @@ async function fetchPredictedOrBest(
   concurrency: number,
   ctx: Context,
 ): Promise<Resolution> {
-  const outcomes = await mapWithConcurrency(ids, concurrency, async (id): Promise<IdOutcome> => {
+  // A slow UniProt name resolver must not occupy every worker ahead of direct model keys.
+  const queue = ids
+    .map((id, index) => ({ id, index, name: isStructureEntryName(id) }))
+    .sort((a, b) => Number(a.name) - Number(b.name));
+  const outcomes = new Array<IdOutcome>(ids.length);
+  await mapWithConcurrency(queue, concurrency, async ({ id, index, name }) => {
+    outcomes[index] = await resolve(id, name);
+  });
+
+  async function resolve(id: string, name: boolean): Promise<IdOutcome> {
     // The handler's source guard only catches ID-*type* confusion (a PDB ID under
     // predicted). An ID that is neither PDB- nor UniProt-shaped passes it, and a
     // shape both upstreams reject answers with a 400, whose throw inside this
     // worker sinks every other ID in the batch. Shape-check per ID so a malformed
     // entry degrades only its own row, which is the "handle your own failures"
-    // contract mapWithConcurrency states. Canonical and isoform accessions and
-    // AlphaFold DB entry IDs all key a model.
-    if (!isPredictionAccession(id) && !isAlphaFoldEntryId(id)) return missed(MALFORMED_ACCESSION);
+    // contract mapWithConcurrency states. A name already gives us UniProt's
+    // verdict, so neither model source needs a second lookup after a miss.
     try {
-      return source === 'predicted' ? await fetchPrediction(id, ctx) : await fetchBest(id, ctx);
+      if (name) {
+        const status = await getUniProtService().resolveAccession(id.toUpperCase(), ctx);
+        if (status.kind === 'unknown') return missed(`UniProtKB has no entry named ${id}.`);
+        if (status.kind === 'inactive') return missed(inactiveAccessionMessage(status));
+        const accession = status.kind === 'merged' ? status.successor : status.accession;
+        if (source === 'best_available') return await fetchBest({ kind: 'active', accession }, ctx);
+        const model = await getAlphaFoldService().getPrediction(accession, ctx);
+        return model
+          ? predictionRecord(model)
+          : missed(`AlphaFold DB has no model for ${accession}.`);
+      }
+      if (!isPredictionAccession(id) && !isAlphaFoldEntryId(id)) return missed(MALFORMED_ACCESSION);
+      if (source === 'predicted') return await fetchPrediction(id, ctx);
+      const accession = isAlphaFoldEntryId(id) ? accessionOfAlphaFoldEntryId(id) : id.toUpperCase();
+      return await fetchBest(accession, ctx);
     } catch (err) {
       // A caller's cancellation stays a cancellation. Anything else — the budget
       // stopping this ID, or a provider lookup failing with any error (3D-Beacons
@@ -854,7 +898,7 @@ async function fetchPredictedOrBest(
       });
       return missed(UPSTREAM_FAILED, 'upstream');
     }
-  });
+  }
   const structures: StructureRecord[] = [];
   const failed: Resolution['failed'] = [];
   const notices: string[] = [];
@@ -879,7 +923,10 @@ async function fetchPredictedOrBest(
 async function fetchPrediction(id: string, ctx: Context): Promise<IdOutcome> {
   const lookup = await getAlphaFoldService().findPrediction(id, ctx);
   if (lookup.kind === 'missed') return missed(missReason(lookup.uniprot, 'AlphaFold DB'));
-  const { model, mergedFrom } = lookup;
+  return predictionRecord(lookup.model, lookup.mergedFrom);
+}
+
+function predictionRecord(model: AlphaFoldModel, mergedFrom?: string): IdOutcome {
   return {
     kind: 'resolved',
     notices: mergedFrom ? [mergedAccessionNotice(mergedFrom, model.uniprotAccession)] : [],
@@ -927,17 +974,19 @@ function isoformOneHint(accession: string): string {
 }
 
 /**
- * The best_available pick for an ID. 3D-Beacons is keyed by accession, so an
- * AlphaFold DB entry ID is reduced to the accession it names first — 3D-Beacons
- * reads the entry ID itself as a different key. When 3D-Beacons misses, or
+ * The best_available pick for an accession or a name's known active entry.
+ * When 3D-Beacons misses, or
  * answers for an accession other than the one requested (a demerged
  * accession's successor, say), UniProt decides: a merge is followed to the
  * successor's pick with a notice, an inactive or unknown accession fails its
  * row, and no record is ever keyed to an accession the caller did not ask for
  * without that notice.
  */
-async function fetchBest(id: string, ctx: Context): Promise<IdOutcome> {
-  const accession = isAlphaFoldEntryId(id) ? accessionOfAlphaFoldEntryId(id) : id.toUpperCase();
+async function fetchBest(
+  id: string | Extract<AccessionStatus, { kind: 'active' }>,
+  ctx: Context,
+): Promise<IdOutcome> {
+  const accession = typeof id === 'string' ? id : id.accession;
   const beacons = getBeaconsService();
   const summary = await beacons.getSummary(accession, ctx);
   const keyedElsewhere = summary.found && summary.accession.toUpperCase() !== accession;
@@ -946,7 +995,8 @@ async function fetchBest(id: string, ctx: Context): Promise<IdOutcome> {
       miss: `3D-Beacons has no model for ${accession}.`,
     });
   }
-  const status = await getUniProtService().resolveAccession(accession, ctx);
+  const status =
+    typeof id === 'string' ? await getUniProtService().resolveAccession(accession, ctx) : id;
   switch (status.kind) {
     case 'merged': {
       const successor = await beacons.getSummary(status.successor, ctx);

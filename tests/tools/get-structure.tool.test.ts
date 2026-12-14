@@ -652,6 +652,195 @@ function serveFederated(byAccession: Record<string, [string, unknown[]] | null>)
   });
 }
 
+describe('protein_get_structure UniProtKB entry names (#110)', () => {
+  beforeEach(() => {
+    getEntries.mockResolvedValue([experimentalMeta('4HHB')]);
+    getPrediction.mockResolvedValue(AF_P69905);
+    serveFederated({ P69905: ['P69905', [pdbeModel('4hhb')]] });
+    resolveAccession.mockImplementation(async (name: string) =>
+      name === 'HBA_HUMAN'
+        ? { kind: 'active', accession: 'P69905' }
+        : { kind: 'unknown', accession: name },
+    );
+  });
+
+  it('keeps successful PDB and computed rows and input spelling alongside a name', async () => {
+    getEntries.mockResolvedValue([
+      experimentalMeta('4HHB'),
+      { ...experimentalMeta('AF_AFP69905F1'), computedModelProvider: 'AlphaFold DB' },
+      { ...experimentalMeta('MA_MAT3VR3570'), computedModelProvider: 'ModelArchive' },
+    ]);
+    const result = await runToolContract(getStructure, {
+      ids: ['4HHB', 'AF_AFP69905F1', 'MA_MAT3VR3570', ' hba_human '],
+    });
+    expect(result.structuredContent).toMatchObject({
+      structures: [{ id: '4HHB' }, { id: 'AF_AFP69905F1' }, { id: 'MA_MAT3VR3570' }],
+      failed: [{ id: 'hba_human' }],
+    });
+    expect(resolveAccession).not.toHaveBeenCalled();
+  });
+
+  it('matches the exact legacy PDB alias with the returned short key only', async () => {
+    const result = await runToolContract(getStructure, {
+      ids: [' pdb_00004hhb ', 'PDB_10004HHB', 'PDB_00004HHBX', 'PDB_00009ZZZ', 'OTHER4HHB'],
+    });
+    expect(result.structuredContent).toMatchObject({
+      structures: [{ id: '4HHB' }],
+      failed: [
+        { id: 'PDB_10004HHB' },
+        { id: 'PDB_00004HHBX' },
+        { id: 'PDB_00009ZZZ' },
+        { id: 'OTHER4HHB' },
+      ],
+    });
+    expect(JSON.stringify(result.content)).toContain('### 4HHB');
+  });
+
+  it('infers best_available on retained names after trimming, dedupe and cap', async () => {
+    const result = await withBatchCap(1, () =>
+      runToolContract(getStructure, { ids: [' hba_human ', 'HBA_HUMAN', '4HHB'] }),
+    );
+    expect(result.structuredContent).toMatchObject({
+      structures: [{ id: 'P69905', pdbId: '4HHB' }],
+      ignored: ['4HHB'],
+      failed: [],
+    });
+    expect(JSON.stringify(result.content)).toContain('P69905');
+    expect(JSON.stringify(result.content)).toContain('Repeated in ids');
+    expect(JSON.stringify(result.content)).not.toMatch(/merged/i);
+    expect(resolveAccession).toHaveBeenCalledExactlyOnceWith('HBA_HUMAN', expect.anything());
+    expect(getSummary).toHaveBeenCalledExactlyOnceWith('P69905', expect.anything());
+  });
+
+  it('keeps explicit experimental on RCSB and suggests the model sources', async () => {
+    getEntries.mockResolvedValue([]);
+    const result = await runToolContract(getStructure, {
+      ids: ['HBA_HUMAN'],
+      source: 'experimental',
+    });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'all_failed',
+          failed: [{ id: 'HBA_HUMAN', reason: expect.stringMatching(/predicted.*best_available/) }],
+        },
+      },
+    });
+    expect(JSON.stringify(result.content)).toMatch(/predicted.*best_available/);
+    expect(resolveAccession).not.toHaveBeenCalled();
+  });
+
+  it.each(['4HHB_12', 'AF_HUMAN', 'MA_MA123'])(
+    'reserves %s for RCSB even when name-shaped',
+    async (id) => {
+      getEntries.mockResolvedValue([]);
+      await runToolContract(getStructure, { ids: [id] });
+      expect(getEntries).toHaveBeenCalledWith([id], expect.anything());
+      await runToolContract(getStructure, { ids: [id], source: 'predicted' });
+      expect(resolveAccession).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['predicted', 'best_available'] as const)(
+    'keeps successful %s rows beside unknown names',
+    async (source) => {
+      const result = await runToolContract(getStructure, {
+        ids: ['HBA_HUMAN', 'ZZZZZ_ZZZZZ'],
+        source,
+      });
+      expect(result.structuredContent).toMatchObject({
+        structures: [{ id: 'P69905' }],
+        failed: [{ id: 'ZZZZZ_ZZZZZ', reason: expect.stringContaining('no entry') }],
+      });
+      expect(JSON.stringify(result.content)).toContain('ZZZZZ_ZZZZZ');
+      expect(JSON.stringify(result.content)).toContain('P69905');
+      expect(source === 'predicted' ? getPrediction : getSummary).toHaveBeenCalledExactlyOnceWith(
+        'P69905',
+        expect.anything(),
+      );
+    },
+  );
+
+  it.each(['predicted', 'best_available'] as const)(
+    'does not recheck a resolved name after a %s miss',
+    async (source) => {
+      getPrediction.mockResolvedValue(null);
+      serveFederated({});
+      const result = await runToolContract(getStructure, { ids: ['HBA_HUMAN'], source });
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          data: {
+            reason: 'all_failed',
+            failed: [{ id: 'HBA_HUMAN', reason: expect.stringContaining('P69905') }],
+          },
+        },
+      });
+      expect(resolveAccession).toHaveBeenCalledTimes(1);
+      expect(siftsRequests()).toEqual(source === 'predicted' ? [] : ['P69905']);
+    },
+  );
+
+  it('reports a failed name lookup as an outage, retaining the name and recovery', async () => {
+    resolveAccession.mockRejectedValue(timeout('UniProt timed out'));
+    const result = await runToolContract(getStructure, { ids: ['HBA_HUMAN'] });
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'upstream_unavailable', failed: [{ id: 'HBA_HUMAN' }] } },
+    });
+    expect(JSON.stringify(result.content)).toContain('re-call');
+    expect(getSummary).not.toHaveBeenCalled();
+  });
+
+  it('keeps distinct identifiers even when a name and accession have the same target', async () => {
+    const result = await runToolContract(getStructure, {
+      ids: ['HBA_HUMAN', 'P69905'],
+      source: 'predicted',
+    });
+    expect(result.structuredContent).toMatchObject({
+      structures: [{ id: 'P69905' }, { id: 'P69905' }],
+      failed: [],
+    });
+    expect(resolveAccession).toHaveBeenCalledTimes(1);
+  });
+
+  it('names inactive replacements and never forwards the inactive key', async () => {
+    resolveAccession.mockResolvedValue({
+      kind: 'inactive',
+      accession: 'OLD_HUMAN',
+      replacements: ['P69905'],
+    });
+    const result = await runToolContract(getStructure, { ids: ['OLD_HUMAN'] });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'all_failed',
+          failed: [{ id: 'OLD_HUMAN', reason: expect.stringContaining('P69905') }],
+        },
+      },
+    });
+    expect(JSON.stringify(result.content)).toContain('P69905');
+    expect(getSummary).not.toHaveBeenCalled();
+  });
+
+  it('passes cancellation to the name lookup without returning a miss', async () => {
+    const controller = new AbortController();
+    resolveAccession.mockImplementation(
+      async (_name: string, { signal }: { signal: AbortSignal }) => {
+        controller.abort(new DOMException('Stopped name lookup', 'AbortError'));
+        signal.throwIfAborted();
+      },
+    );
+    const result = await runToolContract(
+      getStructure,
+      { ids: ['HBA_HUMAN'] },
+      { context: { signal: controller.signal } },
+    );
+    expect(result.structuredContent).toMatchObject({
+      error: { code: -32011, message: expect.stringContaining('Stopped name lookup') },
+    });
+    expect(getSummary).not.toHaveBeenCalled();
+  });
+});
+
 describe('protein_get_structure isoform accessions (#91)', () => {
   /** AlphaFold DB's record for p53 isoform 2, as both of its keys return it. */
   const AF_P04637_2 = {
@@ -1556,6 +1745,51 @@ describe('protein_get_structure call budget', () => {
 
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
+
+  it('keeps a direct model lookup when every worker would wait on entry names', async () => {
+    const names = Array.from(
+      { length: getServerConfig().fanoutConcurrency },
+      (_, i) => `VP${i}_HUMAN`,
+    );
+    resolveAccession.mockImplementation(async (_id: string, c: { signal: AbortSignal }) =>
+      untilAborted(c),
+    );
+    getPrediction.mockImplementation(async (_id: string, c: { signal: AbortSignal }) => {
+      c.signal.throwIfAborted();
+      return AF_P69905;
+    });
+    const call = track(
+      runToolContract(getStructure, { ids: [...names, 'P69905'], source: 'predicted' }),
+    );
+    await vi.advanceTimersByTimeAsync(BUDGET_MS);
+    const result = await call.done;
+    expect(result.structuredContent).toMatchObject({
+      structures: [{ id: 'P69905' }],
+      failed: names.map((id) => ({ id, reason: BUDGET_REASON })),
+    });
+    expect(JSON.stringify(result.content)).toContain('### P69905');
+  });
+
+  it('uses the batch deadline for name resolution before contacting models', async () => {
+    resolveAccession.mockImplementation(async (_id: string, c: { signal: AbortSignal }) =>
+      untilAborted(c),
+    );
+    const call = track(runToolContract(getStructure, { ids: ['HBA_HUMAN'] }));
+    await vi.advanceTimersByTimeAsync(BUDGET_MS - 1);
+    expect(call.state.settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    const result = await call.done;
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'upstream_unavailable',
+          failed: [{ id: 'HBA_HUMAN', reason: BUDGET_REASON }],
+        },
+      },
+    });
+    expect(JSON.stringify(result.content)).toContain(BUDGET_REASON);
+    expect(getSummary).not.toHaveBeenCalled();
+  });
 
   it('settles at the budget with the finished IDs, listing the stopped ones in failed[]', async () => {
     getSummary.mockImplementation(async (acc: string, c: { signal: AbortSignal }) =>
@@ -3393,6 +3627,41 @@ describe('protein_get_structure experimental entry detail', () => {
       ligands: [expect.objectContaining({ compId: 'HEM' })],
       polymerEntities: [expect.objectContaining({ entityId: '4HHB_1', authAsymIds: ['A', 'C'] })],
     });
+  });
+
+  it('renders ligand weights in Da on both surfaces without exposing internal chains (#112)', async () => {
+    getEntries.mockResolvedValue([
+      {
+        ...fullMeta,
+        ligands: [
+          {
+            compId: 'HEM',
+            formula: 'C34 H32 Fe N4 O4',
+            formulaWeight: 616.487,
+            authAsymIds: ['PRIVATE'],
+          },
+          { compId: 'PO4', formulaWeight: 0 },
+          { compId: 'ZN', formula: 'Zn' },
+        ],
+      },
+    ]);
+    const result = await runToolContract(getStructure, { ids: ['4HHB'] });
+    expect(result.structuredContent).toMatchObject({ structures: [{ molecularWeight: 64.74 }] });
+    const served = getStructure.output!.parse(result.structuredContent);
+    expect(served.structures[0]?.ligands).toEqual([
+      { compId: 'HEM', formula: 'C34 H32 Fe N4 O4', formulaWeight: 616.487 },
+      { compId: 'PO4', formulaWeight: 0 },
+      { compId: 'ZN', formula: 'Zn' },
+    ]);
+    expect(JSON.stringify(result.structuredContent)).not.toContain('PRIVATE');
+    const text = result.content
+      .filter((b) => b.type === 'text')
+      .map((b) => b.text)
+      .join('\n');
+    expect(text).toContain('**HEM** — C34 H32 Fe N4 O4 · 616.487 Da');
+    expect(text).toContain('**PO4** — 0 Da');
+    expect(text).toContain('**ZN** — Zn\n');
+    expect(text).not.toContain('PRIVATE');
   });
 
   it('exposes both chain namespaces per polymer entity when they differ (6QNR)', async () => {

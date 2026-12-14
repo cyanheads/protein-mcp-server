@@ -195,12 +195,23 @@ export interface LigandMeta {
   compId: string;
   /** Molecular formula when available. */
   formula?: string;
+  /** Formula weight of this component in Da. */
+  formulaWeight?: number;
   /** Chemical name when available. */
   name?: string;
 }
 
+/** A deposited part of a BIRD molecule. Only a non-polymer can select pocket contacts. */
+export interface BirdEntity {
+  compId?: string;
+  entityId?: string;
+  form: 'polymer' | 'nonpolymer' | 'branched';
+}
+
 /** Normalized entry-level metadata from the GraphQL batch. */
 export interface EntryMeta {
+  /** Entities matching the requested BIRD ID, when reported. */
+  birdEntities?: BirdEntity[];
   /**
    * The modelling provider's own ID for a computed model (e.g. `AF-P69905-F1`,
    * `ma-asfv-asfvg-001`) — the key its coordinate files are published under.

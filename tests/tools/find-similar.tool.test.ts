@@ -879,7 +879,7 @@ describe('protein_find_similar — UniProt accessions under by:"sequence" (#83, 
     expect(searchSequence).not.toHaveBeenCalled();
   });
 
-  it.each(['A0A9Z9Z9Z9', 'P04637-99', 'NOSUCH_HUMAN'])(
+  it.each(['A0A9Z9Z9Z9', 'P04637-99', 'NOENT_HUMAN'])(
     'fails no_sequence naming %s when UniProt has no entry for it',
     async (accession) => {
       getUniProtSequence.mockResolvedValue(null);
@@ -895,25 +895,30 @@ describe('protein_find_similar — UniProt accessions under by:"sequence" (#83, 
     },
   );
 
-  it.each(['NOTANACC', 'P04637-0', '4HHB', 'HBA_HUMANXX', `${'A'.repeat(20)}_HUMAN`])(
-    'fails invalid_accession for %j under both modes before any request',
-    async (uniprot) => {
-      for (const by of ['sequence', 'structure'] as const) {
-        const result = await run({ by, uniprot });
-        expect(result.structuredContent.error).toMatchObject({
-          code: JsonRpcErrorCode.InvalidParams,
-          message: expect.stringContaining(uniprot),
-          data: { reason: 'invalid_accession' },
-        });
-        // The message names every form the field takes, the entry name included.
-        expect(result.structuredContent.error?.message).toContain('HBA_HUMAN');
-      }
-      expect(getUniProtSequence).not.toHaveBeenCalled();
-      expect(resolveAccession).not.toHaveBeenCalled();
-      expect(findPrediction).not.toHaveBeenCalled();
-      expect(fetchJsonMock).not.toHaveBeenCalled();
-    },
-  );
+  it.each([
+    'NOTANACC',
+    'P04637-0',
+    '4HHB',
+    '4HHB_1',
+    'NOSUCH_HUMAN',
+    'HBA_HUMANXX',
+    `${'A'.repeat(20)}_HUMAN`,
+  ])('fails invalid_accession for %j under both modes before any request', async (uniprot) => {
+    for (const by of ['sequence', 'structure'] as const) {
+      const result = await run({ by, uniprot });
+      expect(result.structuredContent.error).toMatchObject({
+        code: JsonRpcErrorCode.InvalidParams,
+        message: expect.stringContaining(uniprot),
+        data: { reason: 'invalid_accession' },
+      });
+      // The message names every form the field takes, the entry name included.
+      expect(result.structuredContent.error?.message).toContain('HBA_HUMAN');
+    }
+    expect(getUniProtSequence).not.toHaveBeenCalled();
+    expect(resolveAccession).not.toHaveBeenCalled();
+    expect(findPrediction).not.toHaveBeenCalled();
+    expect(fetchJsonMock).not.toHaveBeenCalled();
+  });
 
   it('searches an isoform’s own sequence (#91)', async () => {
     const isoform = 'MDDLMLSPDDIEQWFTEDPGPDEAPRMPEAAPPVAPAPAAPTPAAPAPAPSWPLSSSVPSQKTYQGSYGF';
@@ -1088,13 +1093,13 @@ describe('protein_find_similar — UniProtKB entry names on uniprot', () => {
   });
 
   it('by:"structure" fails no_sequence naming an entry name UniProt does not know, with by:"structure" levers only', async () => {
-    resolveAccession.mockResolvedValue({ kind: 'unknown', accession: 'NOSUCH_HUMAN' });
-    const result = await run({ by: 'structure', uniprot: 'nosuch_human' });
+    resolveAccession.mockResolvedValue({ kind: 'unknown', accession: 'NOENT_HUMAN' });
+    const result = await run({ by: 'structure', uniprot: 'noent_human' });
 
-    expect(resolveAccession).toHaveBeenCalledWith('NOSUCH_HUMAN', expect.anything());
+    expect(resolveAccession).toHaveBeenCalledWith('NOENT_HUMAN', expect.anything());
     expect(result.structuredContent.error).toMatchObject({
       code: JsonRpcErrorCode.NotFound,
-      message: expect.stringContaining('NOSUCH_HUMAN'),
+      message: expect.stringContaining('NOENT_HUMAN'),
       data: { reason: 'no_sequence' },
     });
     const hint = String(result.structuredContent.error?.data.recovery?.hint);

@@ -700,8 +700,7 @@ describe('RcsbService.search — a sequence search over both universes (#96)', (
   type FakeHit = { id: string; bitscore?: number; evalue?: number };
   /** One universe's own search: its hits in upstream order, or a failure status. */
   type FakeUniverse =
-    | { hits: FakeHit[]; total?: number; facets?: unknown[] }
-    | { status: number; message?: string };
+    { hits: FakeHit[]; total?: number; facets?: unknown[] } | { status: number; message?: string };
 
   /** A verbose sequence row; only the context fields the hit carries are sent. */
   const toRow = (hit: FakeHit, index: number) => ({

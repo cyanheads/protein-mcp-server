@@ -27,11 +27,12 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const getEntry = vi.fn();
+const resolveAccession = vi.fn();
 const getInterPro = vi.fn();
 vi.mock('@/services/uniprot/uniprot-service.js', async (importOriginal) => ({
   // The real module (UniProtService, error and notice builders) with the singleton swapped.
   ...(await importOriginal<typeof import('@/services/uniprot/uniprot-service.js')>()),
-  getUniProtService: () => ({ getEntry, getInterPro }),
+  getUniProtService: () => ({ getEntry, getInterPro, resolveAccession }),
 }));
 
 const resolveUniprotEntities = vi.fn();
@@ -1002,6 +1003,7 @@ describe('protein_get_annotations accession status through the UniProt service (
     );
     interproCalls = [];
     abortedPaths = [];
+    resolveAccession.mockImplementation(real.resolveAccession.bind(real));
     getEntry.mockImplementation((accession: string, include: AnnotationInclude, c: Context) =>
       real.getEntry(accession, include, c),
     );
@@ -1020,6 +1022,110 @@ describe('protein_get_annotations accession status through the UniProt service (
     http.restore();
     getEntry.mockReset();
     getInterPro.mockReset();
+  });
+
+  it('resolves a name once before asking InterPro and UniProt for canonical annotations', async () => {
+    http.route(
+      {
+        match: on('uniprot.test', '/uniprotkb/HBA_HUMAN'),
+        respond: () =>
+          new Response(null, {
+            status: 303,
+            headers: { location: '/uniprotkb/P69905?from=HBA_HUMAN' },
+          }),
+      },
+      { match: on('uniprot.test', '/uniprotkb/P69905'), respond: P69905_BY_FIELDS },
+      { match: on('interpro.test', '/protein/UniProt/P69905/'), respond: proteinRecord(1) },
+      {
+        match: on('interpro.test', '/entry/interpro/protein/UniProt/P69905/'),
+        respond: entriesPage('P69905', ['IPR002338']),
+      },
+    );
+    const result = await runToolContract(getAnnotations, {
+      uniprot: ' hba_human ',
+      pdb_id: '4HHB',
+      features_offset: 2,
+    });
+    expect(result.structuredContent).toMatchObject({
+      accession: 'P69905',
+      domains: [{ accession: 'IPR002338' }],
+      features: [],
+      featuresTotal: 2,
+    });
+    expect(textOf(result)).toContain('IPR002338');
+    expect(textOf(result)).toContain('P69905');
+    expect(textOf(result)).toContain('No features at offset 2');
+    expect(textOf(result)).not.toMatch(/merged/i);
+    expect(resolveUniprotEntities).not.toHaveBeenCalled();
+    expect(uniprotRequests()).toMatchObject([
+      { path: '/uniprotkb/HBA_HUMAN', fields: 'accession', redirect: 'manual' },
+      { path: '/uniprotkb/P69905', from: null },
+    ]);
+    expect(interproCalls).toEqual([{ accession: 'P69905', settled: true }]);
+  });
+
+  it('reports only the accession merge when an entry name resolves to a subsequently merged key', async () => {
+    http.route(
+      {
+        match: on('uniprot.test', '/uniprotkb/OLD_HUMAN'),
+        respond: () =>
+          new Response(null, {
+            status: 303,
+            headers: { location: '/uniprotkb/Q1HDT5?from=OLD_HUMAN' },
+          }),
+      },
+      { match: on('uniprot.test', '/uniprotkb/Q1HDT5'), respond: REDIRECT_Q1HDT5 },
+      { match: on('uniprot.test', '/uniprotkb/P69905'), respond: P69905_BY_FIELDS },
+    );
+    const result = await runToolContract(getAnnotations, {
+      uniprot: 'OLD_HUMAN',
+      include: 'features',
+    });
+    expect(result.structuredContent).toMatchObject({
+      accession: 'P69905',
+      notice: expect.stringContaining('Q1HDT5 was merged into P69905'),
+    });
+    expect(textOf(result)).toContain('Q1HDT5 was merged into P69905');
+    expect(textOf(result)).not.toContain('OLD_HUMAN was merged');
+    expect(interproCalls).toEqual([]);
+  });
+
+  it('keeps inactive entry-name replacements and skips annotation providers', async () => {
+    http.route({
+      match: on('uniprot.test', '/uniprotkb/OLD_HUMAN'),
+      respond: () =>
+        Response.json({
+          entryType: 'Inactive',
+          inactiveReason: { inactiveReasonType: 'DEMERGED', mergeDemergeTo: ['P69905', 'P68871'] },
+        }),
+    });
+    const result = await runToolContract(getAnnotations, { uniprot: 'OLD_HUMAN' });
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'inactive_accession', replacements: ['P69905', 'P68871'] } },
+    });
+    expect(textOf(result)).toContain('P69905, P68871');
+    expect(interproCalls).toEqual([]);
+  });
+
+  it('names an unknown entry on both surfaces without reading InterPro', async () => {
+    http.route({
+      match: on('uniprot.test', '/uniprotkb/ZZZZZ_ZZZZZ'),
+      respond: () => Response.json({}, { status: 404 }),
+    });
+    const result = await runToolContract(getAnnotations, { uniprot: 'ZZZZZ_ZZZZZ' });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        message: expect.stringContaining('ZZZZZ_ZZZZZ'),
+        data: {
+          reason: 'accession_not_found',
+          recovery: { hint: expect.stringContaining('name') },
+        },
+      },
+    });
+    expect(textOf(result)).toContain('ZZZZZ_ZZZZZ');
+    expect(textOf(result)).toContain('Recovery:');
+    expect(http.calls).toHaveLength(1);
+    expect(interproCalls).toEqual([]);
   });
 
   it("answers a merged accession for its successor: the successor's own fields, its InterPro, the merge notice first", async () => {

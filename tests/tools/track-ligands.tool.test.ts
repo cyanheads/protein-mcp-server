@@ -517,6 +517,80 @@ describe('protein_track_ligands — find_ligand', () => {
 });
 
 describe('protein_track_ligands — structures_with_ligand', () => {
+  it('returns mixed BIRD entities and component IDs without inferring hosts (#108)', async () => {
+    searchByLigand.mockResolvedValue({
+      total: 18,
+      hits: [{ id: '1PFE' }, { id: 'MISS' }, { id: 'SPAR' }],
+    });
+    const birdEntities = [
+      { entityId: '1PFE_2', form: 'polymer' },
+      { entityId: '1PFE_4', form: 'nonpolymer', compId: 'QUI' },
+    ];
+    getEntries.mockResolvedValue([
+      {
+        id: '1PFE',
+        birdEntities,
+        ligands: [{ compId: 'QUI', authAsymIds: ['B'] }],
+        polymerEntities: [{ entityId: '1PFE_2', authAsymIds: ['B'] }],
+      },
+      { id: 'SPAR', birdEntities: [{ form: 'branched' }], ligands: [], polymerEntities: [] },
+    ]);
+    const result = await runToolContract(trackLigands, {
+      mode: 'structures_with_ligand',
+      comp_id: ' prd_000491 ',
+      limit: 3,
+    });
+    expect(getEntries).toHaveBeenCalledExactlyOnceWith(
+      ['1PFE', 'MISS', 'SPAR'],
+      expect.anything(),
+      'PRD_000491',
+    );
+    expect(result.structuredContent).toEqual({
+      mode: 'structures_with_ligand',
+      totalCount: 18,
+      start: 0,
+      nextStart: 3,
+      resolvedCompId: 'PRD_000491',
+      structures: [
+        { id: '1PFE', birdEntities },
+        { id: 'MISS' },
+        { id: 'SPAR', birdEntities: [{ form: 'branched' }] },
+      ],
+    });
+    const text = result.content
+      .filter((b) => b.type === 'text')
+      .map((b) => b.text)
+      .join('\n');
+    for (const value of [
+      '1PFE_2',
+      'polymer',
+      '1PFE_4',
+      'nonpolymer',
+      'QUI',
+      'branched',
+      'PRD_000491',
+    ])
+      expect(text).toContain(value);
+    expect(text).not.toContain('host entity');
+  });
+
+  it('reports a zero BIRD total without guessing dictionary status (#108)', async () => {
+    searchByLigand.mockResolvedValue({ total: 0, hits: [] });
+    const result = await runToolContract(trackLigands, {
+      mode: 'structures_with_ligand',
+      comp_id: 'PRD_999999',
+    });
+    const notice =
+      'No experimental PDB entry matches BIRD ID PRD_999999. Check the ID or resolve a name via find_ligand.';
+    expect(result.structuredContent).toMatchObject({ totalCount: 0, structures: [], notice });
+    expect(
+      result.content
+        .filter((b) => b.type === 'text')
+        .map((b) => b.text)
+        .join('\n'),
+    ).toContain(notice);
+    expect(getChemComp).not.toHaveBeenCalled();
+  });
   it('returns matching structures with resolution, records the total + resolved comp id', async () => {
     searchByLigand.mockResolvedValue({
       total: 1200,
@@ -1563,6 +1637,26 @@ describe('protein_track_ligands — binding_site', () => {
     }
     expect(`${error.message} ${hint}`).not.toMatch(/experimental-only/);
   });
+
+  it.each([
+    ['1CWA', 'PRD_000142', []],
+    ['1PFE', 'PRD_000491', ['CL', 'QUI']],
+  ] as const)(
+    'explains a BIRD selector miss without denying its presence in %s (#108)',
+    async (pdb_id, prdId, heldComponents) => {
+      const polymerLigands = [{ entityId: `${pdb_id}_2`, prdId }];
+      getBindingSites.mockResolvedValue({ kind: 'no_contacts', heldComponents, polymerLigands });
+      const { error, hint, text } = await miss({ pdb_id, comp_id: prdId.toLowerCase() });
+      expect(error.data).toMatchObject({ heldComponents, polymerLigands });
+      expect(error.message).toContain(`${pdb_id}_2`);
+      expect(error.message).not.toContain(`holds no ${prdId}`);
+      expect(hint).toContain('BIRD');
+      expect(hint).toContain('structures_with_ligand');
+      expect(hint).not.toContain('Pass one of CL, QUI');
+      expect(text).toContain(error.message);
+      expect(text).toContain(hint);
+    },
+  );
 
   it('names every polymer ligand and held component together, plural chains and a comp_id it lacks included (#105)', async () => {
     getBindingSites.mockResolvedValue({

@@ -217,8 +217,7 @@ export async function streamText(
  * was read to the end, so it also knows the body's length in characters.
  */
 export type TextWindow =
-  | { more: true; text: string }
-  | { more: false; text: string; totalLength: number };
+  { more: true; text: string } | { more: false; text: string; totalLength: number };
 
 /**
  * Read characters `[offset, offset + length)` of a text body. The read stops

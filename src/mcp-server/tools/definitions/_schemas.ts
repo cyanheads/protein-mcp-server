@@ -539,5 +539,6 @@ export const ligandSchema = z
     compId: z.string().describe('Chemical component ID (e.g. HEM).'),
     name: z.string().optional().describe('Chemical name.'),
     formula: z.string().optional().describe('Molecular formula.'),
+    formulaWeight: z.number().optional().describe('Formula weight of this component in Da.'),
   })
   .describe('A bound ligand (non-polymer chemical component).');

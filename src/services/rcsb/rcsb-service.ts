@@ -19,6 +19,7 @@ import { MIN_SEQUENCE_RESIDUES, normalizeProteinSequence } from '../shared/prote
 import type {
   BindingResidue,
   BindingSite,
+  BirdEntity,
   ChemComp,
   ChemCompMatches,
   ContentType,
@@ -326,9 +327,8 @@ export class RcsbService {
   }
 
   /**
-   * Find entries holding a bound copy of a ligand (exact chemical component ID),
-   * highest-resolution first — see {@link ligandContainmentQuery} for what
-   * counts as bound. Containment is boolean so RCSB's relevance score is
+   * Find entries containing a bound CCD component or a deposited BIRD molecule,
+   * highest-resolution first. Containment is boolean so RCSB's relevance score is
    * uniform; a server-side resolution sort orders the page by a signal that
    * actually discriminates (the returned page is the globally best-resolution
    * entries, not an arbitrary PDB-ID-ascending slice).
@@ -343,11 +343,11 @@ export class RcsbService {
       ctx,
       'RcsbService.searchByLigand',
     );
-    return toSearchResult(raw);
+    return { total: ligandSearchTotal(raw), hits: normalizeHits(raw.result_set) };
   }
 
   /**
-   * Count PDB entries holding a bound copy of a ligand (its deposition
+   * Count PDB entries matching a CCD or BIRD ID (its deposition
    * frequency) — the same match set {@link searchByLigand} pages, so the two
    * totals agree. Used to re-rank name-search candidates so the canonical,
    * most-deposited component surfaces first — a count-only query (rows 0), no
@@ -359,7 +359,7 @@ export class RcsbService {
       ctx,
       'RcsbService.countEntriesWithLigand',
     );
-    return raw.total_count ?? 0;
+    return ligandSearchTotal(raw);
   }
 
   /**
@@ -396,7 +396,7 @@ export class RcsbService {
         ctx,
         'RcsbService.findChemComps',
       );
-      return { ids: normalizeHits(raw.result_set).map((h) => h.id), total: raw.total_count ?? 0 };
+      return { ids: normalizeHits(raw.result_set).map((h) => h.id), total: ligandSearchTotal(raw) };
     };
 
     if (!isChemicalFormula(query)) return search(chemNameQuery(query));
@@ -425,16 +425,18 @@ export class RcsbService {
 
   // ─── GraphQL metadata ────────────────────────────────────────────────────────
 
-  /** Batched entry metadata for up to N PDB IDs in one GraphQL call. */
-  async getEntries(ids: string[], ctx: Context): Promise<EntryMeta[]> {
+  /** Batched entry metadata, including matching entities when searching by BIRD ID. */
+  async getEntries(ids: string[], ctx: Context, prdId?: string): Promise<EntryMeta[]> {
     if (ids.length === 0) return [];
     const data = await this.graphql<{ entries: RawEntry[] | null }>(
       ENTRIES_QUERY,
-      { ids: ids.map((id) => id.toUpperCase()) },
+      { ids: ids.map((id) => id.toUpperCase()), bird: !!prdId },
       ctx,
       'RcsbService.getEntries',
     );
-    return (data.entries ?? []).filter((e): e is RawEntry => e != null).map(normalizeEntry);
+    return (data.entries ?? [])
+      .filter((e): e is RawEntry => e != null)
+      .map((e) => normalizeEntry(e, prdId));
   }
 
   /**
@@ -1023,10 +1025,21 @@ function endsSearch(error: unknown, ctx: Context): boolean {
   return error instanceof McpError && error.code === JsonRpcErrorCode.RateLimited;
 }
 
+/** postSearch maps a 204 to zero. Only a confirmed zero justifies a formula fallback. */
+function ligandSearchTotal({ total_count: total }: RawSearchResponse): number {
+  if (typeof total !== 'number' || !Number.isSafeInteger(total) || total < 0) {
+    throw new McpError(
+      JsonRpcErrorCode.InternalError,
+      'RCSB did not report a valid total for the ligand search. Retry the search.',
+    );
+  }
+  return total;
+}
+
 /**
- * Ligand-containment search body (exact chemical-component ID), shared by
- * searchByLigand and countEntriesWithLigand: entries holding a bound copy, as
- * {@link ligandNode} defines it. Defaults to experimental content; `rows` bounds
+ * A BIRD molecule can span multiple entity types in the same structure.
+ * OR at entry level so counts and pages both include each structure once.
+ * CCD IDs keep the bound-only match. Defaults to experimental content; `rows` bounds
  * the page (0 for a count-only query), and `sortByResolution` orders entries
  * best-resolution-first (skip it for counts — order is moot).
  */
@@ -1037,8 +1050,17 @@ function ligandContainmentQuery(
   rows: number,
   sortByResolution: boolean,
 ): unknown {
+  const id = compId.trim().toUpperCase();
   return {
-    query: ligandNode(compId),
+    query: id.startsWith('PRD_')
+      ? {
+          type: 'group',
+          logical_operator: 'or',
+          nodes: ['polymer', 'nonpolymer', 'branched'].map((form) =>
+            textNode(`rcsb_${form}_entity_container_identifiers.prd_id`, 'exact_match', id),
+          ),
+        }
+      : ligandNode(id),
     return_type: 'entry',
     request_options: {
       ...contentTypeOption(contentType ?? ['experimental']),
@@ -1324,7 +1346,7 @@ const CSM_PROVIDER_NAMES: Record<string, string> = {
   ModelArchive: 'ModelArchive',
 };
 
-function normalizeEntry(raw: RawEntry): EntryMeta {
+function normalizeEntry(raw: RawEntry, prdId?: string): EntryMeta {
   const provenance = raw.rcsb_comp_model_provenance;
   const sourceDb = provenance?.source_db;
   const computedModelProvider = sourceDb ? (CSM_PROVIDER_NAMES[sourceDb] ?? sourceDb) : undefined;
@@ -1336,8 +1358,10 @@ function normalizeEntry(raw: RawEntry): EntryMeta {
     .filter((l): l is LigandMeta => l != null);
   const methods = (raw.exptl ?? []).map((e) => e.method).filter((m): m is string => !!m);
   const resolution = raw.rcsb_entry_info?.resolution_combined?.[0];
+  const birdEntities = prdId ? matchingBirdEntities(raw, prdId) : undefined;
   return {
     id: raw.rcsb_id,
+    ...(birdEntities?.length ? { birdEntities } : {}),
     ...(computedModelProvider ? { computedModelProvider } : {}),
     ...(provenance?.entry_id ? { computedModelEntryId: provenance.entry_id } : {}),
     ...(pdbCompatible === 'Y' || pdbCompatible === 'N'
@@ -1356,6 +1380,32 @@ function normalizeEntry(raw: RawEntry): EntryMeta {
     polymerEntities,
     ligands,
   };
+}
+
+/** Match on the entity identifier container, never on a shared author chain. */
+function matchingBirdEntities(raw: RawEntry, prdId: string): BirdEntity[] {
+  const matches: BirdEntity[] = [];
+  for (const entity of raw.polymer_entities ?? []) {
+    if (entity.rcsb_polymer_entity_container_identifiers?.prd_id === prdId) {
+      matches.push({ form: 'polymer', ...(entity.rcsb_id ? { entityId: entity.rcsb_id } : {}) });
+    }
+  }
+  for (const entity of raw.nonpolymer_entities ?? []) {
+    const ids = entity.rcsb_nonpolymer_entity_container_identifiers;
+    if (ids?.prd_id === prdId) {
+      matches.push({
+        form: 'nonpolymer',
+        ...(entity.rcsb_id ? { entityId: entity.rcsb_id } : {}),
+        ...(ids.nonpolymer_comp_id ? { compId: ids.nonpolymer_comp_id } : {}),
+      });
+    }
+  }
+  for (const entity of raw.branched_entities ?? []) {
+    if (entity.rcsb_branched_entity_container_identifiers?.prd_id === prdId) {
+      matches.push({ form: 'branched', ...(entity.rcsb_id ? { entityId: entity.rcsb_id } : {}) });
+    }
+  }
+  return matches.sort((a, b) => compareEntityIds(a.entityId, b.entityId));
 }
 
 function normalizePolymerEntity(raw: RawPolymerEntity): PolymerEntityMeta {
@@ -1394,12 +1444,10 @@ function normalizeLigand(raw: RawNonpolymerEntity): LigandMeta | undefined {
   const container = raw.rcsb_nonpolymer_entity_container_identifiers;
   const compId = container?.nonpolymer_comp_id;
   if (!compId) return;
-  const chem = raw.nonpolymer_comp?.chem_comp;
   const authAsymIds = container.auth_asym_ids;
   return {
     compId,
-    ...(chem?.name ? { name: chem.name } : {}),
-    ...(chem?.formula ? { formula: chem.formula } : {}),
+    ...componentDetails(raw.nonpolymer_comp?.chem_comp),
     ...(authAsymIds && authAsymIds.length > 0 ? { authAsymIds } : {}),
   };
 }
@@ -1430,6 +1478,15 @@ function parseAuthSeqId(raw: string | undefined): number | undefined {
   return Number.isInteger(n) ? n : undefined;
 }
 
+/** Both the GraphQL entry and REST component use the CCD formula weight in Da. */
+function componentDetails(chem: RawChemComp['chem_comp']) {
+  return {
+    ...(chem?.name ? { name: chem.name } : {}),
+    ...(chem?.formula ? { formula: chem.formula } : {}),
+    ...(typeof chem?.formula_weight === 'number' ? { formulaWeight: chem.formula_weight } : {}),
+  };
+}
+
 function normalizeChemComp(id: string, raw: RawChemComp): ChemComp {
   const descriptors = raw.rcsb_chem_comp_descriptor;
   const smiles =
@@ -1442,11 +1499,7 @@ function normalizeChemComp(id: string, raw: RawChemComp): ChemComp {
     raw.pdbx_chem_comp_descriptor?.find((d) => d.type === 'InChIKey')?.descriptor;
   return {
     compId: id,
-    ...(raw.chem_comp?.name ? { name: raw.chem_comp.name } : {}),
-    ...(raw.chem_comp?.formula ? { formula: raw.chem_comp.formula } : {}),
-    ...(typeof raw.chem_comp?.formula_weight === 'number'
-      ? { formulaWeight: raw.chem_comp.formula_weight }
-      : {}),
+    ...componentDetails(raw.chem_comp),
     ...(smiles ? { smiles } : {}),
     ...(inchikey ? { inchikey } : {}),
     ...(raw.chem_comp?.type ? { type: raw.chem_comp.type } : {}),
@@ -1456,6 +1509,10 @@ function normalizeChemComp(id: string, raw: RawChemComp): ChemComp {
 // ─── Raw GraphQL/REST payload shapes (all optional — upstream is sparse) ─────────
 
 interface RawEntry {
+  branched_entities?: Array<{
+    rcsb_id?: string;
+    rcsb_branched_entity_container_identifiers?: { prd_id?: string | null };
+  }> | null;
   exptl?: Array<{ method?: string }>;
   nonpolymer_entities?: RawNonpolymerEntity[];
   /** `pdb_format_compatible` is "Y"/"N" on experimental entries, null on computed models. */
@@ -1474,15 +1531,20 @@ interface RawPolymerEntity {
   rcsb_entity_source_organism?: Array<{ ncbi_scientific_name?: string }>;
   rcsb_id?: string;
   rcsb_polymer_entity?: { pdbx_description?: string };
-  rcsb_polymer_entity_container_identifiers?: { asym_ids?: string[]; auth_asym_ids?: string[] };
+  rcsb_polymer_entity_container_identifiers?: {
+    asym_ids?: string[];
+    auth_asym_ids?: string[];
+    prd_id?: string | null;
+  };
 }
 
 interface RawNonpolymerEntity {
-  nonpolymer_comp?: { chem_comp?: { name?: string; formula?: string } };
+  nonpolymer_comp?: Pick<RawChemComp, 'chem_comp'> | null;
   rcsb_id?: string;
   rcsb_nonpolymer_entity_container_identifiers?: {
     auth_asym_ids?: string[];
     nonpolymer_comp_id?: string;
+    prd_id?: string | null;
   };
 }
 
@@ -1547,14 +1609,19 @@ interface RawTargetNeighbor {
 }
 
 interface RawChemComp {
-  chem_comp?: { name?: string; formula?: string; formula_weight?: number; type?: string };
+  chem_comp?: {
+    name?: string;
+    formula?: string;
+    formula_weight?: number | null;
+    type?: string;
+  } | null;
   pdbx_chem_comp_descriptor?: Array<{ type?: string; descriptor?: string }>;
   rcsb_chem_comp_descriptor?: { SMILES?: string; SMILES_stereo?: string; InChIKey?: string };
 }
 
 // ─── GraphQL queries ──────────────────────────────────────────────────────────
 
-const ENTRIES_QUERY = `query Entries($ids: [String!]!) {
+const ENTRIES_QUERY = `query Entries($ids: [String!]!, $bird: Boolean!) {
   entries(entry_ids: $ids) {
     rcsb_id
     struct { title }
@@ -1566,14 +1633,19 @@ const ENTRIES_QUERY = `query Entries($ids: [String!]!) {
     polymer_entities {
       rcsb_id
       rcsb_polymer_entity { pdbx_description }
-      rcsb_polymer_entity_container_identifiers { auth_asym_ids asym_ids }
+      rcsb_polymer_entity_container_identifiers { auth_asym_ids asym_ids prd_id @include(if: $bird) }
       entity_poly { rcsb_sample_sequence_length }
       rcsb_entity_source_organism { ncbi_scientific_name }
     }
     nonpolymer_entities {
       rcsb_id
       rcsb_nonpolymer_entity_container_identifiers { nonpolymer_comp_id auth_asym_ids }
-      nonpolymer_comp { chem_comp { name formula } }
+      rcsb_nonpolymer_entity_container_identifiers @include(if: $bird) { prd_id }
+      nonpolymer_comp { chem_comp { name formula formula_weight } }
+    }
+    branched_entities @include(if: $bird) {
+      rcsb_id
+      rcsb_branched_entity_container_identifiers { prd_id }
     }
   }
 }`;

@@ -120,15 +120,23 @@ describe('fetchJson — redirect and errorHeaders pass-through', () => {
   const initOf = (spy: { mock: { calls: unknown[][] } }) =>
     spy.mock.calls[0]?.[1] as RequestInit | undefined;
 
-  it('sends no redirect mode by default, so fetch follows redirects as it always has', async () => {
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ a: 1 }));
+  it('follows a chain of redirects by default and parses the final response', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: '/b/' } }))
+      .mockResolvedValueOnce(new Response(null, { status: 303, headers: { location: 'c' } }))
+      .mockResolvedValueOnce(Response.json({ a: 1 }));
     await expect(
       fetchJson('https://api.test/a', createMockContext(), {
         operation: 'test',
         label: 'Test API',
       }),
     ).resolves.toEqual({ a: 1 });
-    expect(initOf(fetchSpy)).not.toHaveProperty('redirect');
+    expect(fetchSpy.mock.calls.map(([url]) => String(url))).toEqual([
+      'https://api.test/a',
+      'https://api.test/b/',
+      'https://api.test/b/c',
+    ]);
   });
 
   it("forwards redirect: 'manual' and errorHeaders: an unfollowed 303 throws InvalidRequest with its Location, unretried", async () => {
