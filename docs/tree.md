@@ -1,6 +1,6 @@
 # protein-mcp-server - Directory Structure
 
-Generated on: 2026-11-14 20:18:55
+Generated on: 2026-12-14 23:17:52
 
 ```text
 protein-mcp-server/
@@ -262,6 +262,7 @@ protein-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
