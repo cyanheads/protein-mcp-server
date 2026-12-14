@@ -23,6 +23,12 @@ import { mapWithConcurrency } from '@/services/shared/async.js';
 import { budgetExhaustion, withCallBudget } from '@/services/shared/call-budget.js';
 
 const inputSchema = z.object({
+  include_alignment: z
+    .boolean()
+    .default(false)
+    .describe(
+      'Include aligned residue runs and superposition matrices for each completed pair when available. Set this again on resume to receive the blocks.',
+    ),
   structures: z
     .array(
       z
@@ -88,6 +94,38 @@ const inputSchema = z.object({
     ),
 });
 
+const region = z
+  .object({
+    asym_id: z.string().min(1).describe('Label chain ID (label_asym_id).'),
+    beg_seq_id: z
+      .int()
+      .positive()
+      .describe('First residue in the run, in 1-based label sequence numbering.'),
+    beg_index: z
+      .int()
+      .nonnegative()
+      .describe('Zero-based start index reported by RCSB for this run.'),
+    length: z.int().positive().describe('Number of residues in the run.'),
+  })
+  .describe('One contiguous run of aligned residues.');
+
+const alignmentBlocks = z
+  .array(
+    z
+      .object({
+        regions: z
+          .array(z.array(region).min(1).describe('Runs for one structure in this block.'))
+          .length(2)
+          .describe('Residue runs in [a, b] order. Each side can have a different number of runs.'),
+        transformations: z
+          .array(z.array(z.number()).length(16).describe('One structure’s superposition matrix.'))
+          .length(2)
+          .describe('Superposition matrices in [a, b] order, each a flat column-major 4×4 matrix.'),
+      })
+      .describe('A separately superposed part of the pair.'),
+  )
+  .min(1);
+
 const outputSchema = z.object({
   method: z.string().describe('Alignment method used.'),
   reference: z.enum(['first', 'all_pairs']).describe('Comparison mode used.'),
@@ -102,6 +140,11 @@ const outputSchema = z.object({
             ),
           b: z.string().describe('Second structure of the pair (entry[.chain]).'),
           status: z.enum(['complete', 'computing', 'failed']).describe('Outcome for this pair.'),
+          alignment: alignmentBlocks
+            .optional()
+            .describe(
+              'Ordered RCSB alignment blocks when include_alignment is true. Omitted for incomplete or malformed data and on resume without a verifiable pair.',
+            ),
           tmScore: z
             .number()
             .optional()
@@ -250,7 +293,7 @@ export const compareStructures = tool('protein_compare_structures', {
       );
     }
     const timeoutMs = input.timeout_s ? input.timeout_s * 1000 : cfg.asyncPollTimeoutMs;
-    const method = input.method as AlignmentMethod;
+    const { method } = input;
 
     const pairs = buildPairs(structures, input.reference);
 
@@ -281,17 +324,20 @@ export const compareStructures = tool('protein_compare_structures', {
     // concurrency wait for a free slot, so without it the waves multiply timeout_s.
     const { rows, budgetStop } = await withCallBudget(ctx, async (call) => {
       const rows = await mapWithConcurrency(pairs, cfg.fanoutConcurrency, async ([a, b]) => {
-        const resumeUuid = resumeByPair.get(pairKey(label(a), label(b)));
+        let base = { a: label(a), b: label(b) };
+        const resumeUuid = resumeByPair.get(pairKey(base.a, base.b));
         const outcome = resumeUuid
           ? await alignment.resumePair(resumeUuid, timeoutMs, call)
           : await alignment.comparePair(toCompare(a), toCompare(b), method, timeoutMs, call);
-        let base = { a: label(a), b: label(b) };
-        if (outcome.status === 'complete' && resumeUuid && outcome.job) {
+        let includeAlignment = input.include_alignment;
+        if (outcome.status === 'complete' && resumeUuid) {
+          // Only a job echo can establish the submitted axes on resume.
+          if (!outcome.job?.structures) includeAlignment = false;
           const oriented = orientResumedJob(outcome.job, base, method, resumeUuid);
           if ('reason' in oriented) rejection ??= oriented;
           else base = oriented;
         }
-        return pairRow(base, outcome);
+        return pairRow(base, outcome, includeAlignment);
       });
       return { rows, budgetStop: budgetExhaustion(call) };
     });
@@ -335,7 +381,7 @@ export const compareStructures = tool('protein_compare_structures', {
         `| ${p.a} ↔ ${p.b} | ${p.status} | ${tm} | ${rmsd} | ${aligned} | ${modeled} | ${coverage} |${extras}`,
       );
     }
-    const notes = result.pairs.filter((p) => p.error || p.uuid);
+    const notes = result.pairs.filter((p) => p.error || p.uuid || p.alignment);
     if (notes.length > 0) {
       lines.push('');
       for (const p of notes) {
@@ -344,6 +390,10 @@ export const compareStructures = tool('protein_compare_structures', {
           lines.push(
             `- ${p.a} ↔ ${p.b}: job ${p.uuid}${p.status === 'computing' ? ' (computing)' : ''}`,
           );
+        if (p.alignment) {
+          const { a, b, alignment } = p;
+          lines.push('', markdown().codeBlock(JSON.stringify({ a, b, alignment }), 'json').build());
+        }
       }
     }
     return [{ type: 'text', text: lines.join('\n') }];
@@ -369,7 +419,7 @@ function dedupeStructures(structures: StructInput[]): {
   for (const s of structures) {
     const key = label(s);
     if (seen.has(key)) {
-      repeated.push(label(s));
+      repeated.push(key);
       continue;
     }
     seen.add(key);
@@ -433,7 +483,7 @@ interface PairLabels {
  * One pairs[] row from a pair's outcome: only the scores the job reported, and
  * the job UUID on every row whose job was submitted — a failed pair's included.
  */
-function pairRow(labels: PairLabels, outcome: PairOutcome): PairRow {
+function pairRow(labels: PairLabels, outcome: PairOutcome, includeAlignment: boolean): PairRow {
   if (outcome.status === 'computing') return { ...labels, status: 'computing', uuid: outcome.uuid };
   if (outcome.status === 'failed') {
     return {
@@ -444,10 +494,15 @@ function pairRow(labels: PairLabels, outcome: PairOutcome): PairRow {
     };
   }
   const { scores } = outcome;
+  const alignment =
+    includeAlignment && outcome.rawAlignment !== undefined
+      ? alignmentBlocks.safeParse(outcome.rawAlignment).data
+      : undefined;
   return {
     ...labels,
     status: 'complete',
     uuid: outcome.uuid,
+    ...(alignment ? { alignment } : {}),
     ...(typeof scores.tmScore === 'number' ? { tmScore: scores.tmScore } : {}),
     ...(typeof scores.rmsd === 'number' ? { rmsd: scores.rmsd } : {}),
     ...(typeof scores.similarityScore === 'number'
@@ -479,18 +534,18 @@ interface ResumeRejection {
  * the current order.
  */
 function orientResumedJob(
-  job: AlignmentJob,
+  job: AlignmentJob | undefined,
   current: PairLabels,
   method: AlignmentMethod,
   uuid: string,
 ): PairLabels | ResumeRejection {
-  if (job.method && job.method !== method) {
+  if (job?.method && job.method !== method) {
     return {
       reason: 'resume_method_mismatch',
       message: `Alignment job ${uuid} for ${current.a} ↔ ${current.b} ran ${job.method}, not the requested ${method}.`,
     };
   }
-  if (!job.structures) return current;
+  if (!job?.structures) return current;
   const first = compareLabel(job.structures[0]);
   const second = compareLabel(job.structures[1]);
   if (pairKey(first, second) !== pairKey(current.a, current.b)) {

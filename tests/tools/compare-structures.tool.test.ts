@@ -4,7 +4,7 @@
  * pair-key uniqueness invariant it protects, the computing/ticket outcome with
  * enrichment, the computing notice's resume recipe replayed with only the
  * arguments it names, and format() rendering of both failure detail and job tickets.
- * Alignment mocked, except for the call-budget cases, which run the real
+ * Alignment mocked, except for block and call-budget cases, which run the real
  * alignment service over a fake upstream on fake timers.
  * @module tests/tools/compare-structures.tool.test
  */
@@ -860,6 +860,22 @@ const textOf = (result: { content: Array<{ type: string; text?: string }> }) =>
     .join('\n');
 
 describe('protein_compare_structures failed pairs keep a submitted job UUID (#101)', () => {
+  it('keeps alignment absent on pending and failed pairs even when requested', async () => {
+    comparePair
+      .mockResolvedValueOnce({ status: 'computing', uuid: 'pending' })
+      .mockResolvedValueOnce({ status: 'failed', uuid: 'failed', error: 'poll failed' });
+    const result = await runToolContract(compareStructures, {
+      structures: three,
+      include_alignment: true,
+    });
+    expect(result.structuredContent).toMatchObject({
+      pairs: [{ status: 'computing' }, { status: 'failed' }],
+    });
+    expect(result.structuredContent).not.toHaveProperty('pairs.0.alignment');
+    expect(result.structuredContent).not.toHaveProperty('pairs.1.alignment');
+    expect(textOf(result)).not.toContain('transformations');
+  });
+
   it('carries the uuid of a failed pair whose job was submitted on both surfaces, and says how to resume it', async () => {
     comparePair
       .mockResolvedValueOnce({ status: 'failed', uuid: 'job-7', error: 'poll failed' })
@@ -942,7 +958,7 @@ describe('protein_compare_structures resume recipe in the computing notice', () 
   });
 });
 
-describe('protein_compare_structures settles inside the 50 s call budget (#101)', () => {
+describe('protein_compare_structures over the real alignment service', () => {
   const ORIGIN = 'https://alignment.test';
   type Responder = (req: Request) => Promise<Response> | Response;
   type Output = Awaited<ReturnType<typeof compareStructures.handler>>;
@@ -1024,6 +1040,141 @@ describe('protein_compare_structures settles inside the 50 s call budget (#101)'
     comparePair.mockReset();
     resumePair.mockReset();
     vi.useRealTimers();
+  });
+
+  describe('optional alignment blocks (#111)', () => {
+    const structures = [{ pdb_id: '4HHB' }, { pdb_id: '1CRN' }];
+    const run = { asym_id: 'A', beg_seq_id: 99, beg_index: 0, length: 15 };
+    const other = { asym_id: 'b', beg_seq_id: 6, beg_index: 0, length: 26 };
+    const reference = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    const moved = [0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, -0.3184477651381591, 1e-9, 5, 1];
+    const block = {
+      regions: [[run, { ...run, beg_seq_id: 117, beg_index: 18, length: 11 }], [other]],
+      transformations: [reference, moved],
+    };
+    const summary = { scores: [{ type: 'RMSD', value: 1.85 }] };
+    const poll = (structure_alignment: unknown, echo = true) =>
+      Response.json({
+        results: [
+          {
+            ...(echo ? { structures: [{ entry_id: '4HHB' }, { entry_id: '1CRN' }] } : {}),
+            summary,
+            structure_alignment,
+          },
+        ],
+      });
+
+    it('keeps the default response score-only when the poll carries alignment blocks', async () => {
+      serve(accepted, () => poll([block]));
+      const result = await runToolContract(compareStructures, { structures });
+      expect(result.structuredContent).toMatchObject({
+        pairs: [{ a: '4HHB', b: '1CRN', status: 'complete', rmsd: 1.85, uuid: 'job-1CRN' }],
+      });
+      expect(result.structuredContent).not.toHaveProperty('pairs.0.alignment');
+      expect(textOf(result)).not.toContain('transformations');
+      expect(textOf(result)).toContain('| 4HHB ↔ 1CRN | complete | — | 1.85 |');
+      const disabled = await runToolContract(compareStructures, {
+        structures,
+        include_alignment: false,
+      });
+      expect(disabled.structuredContent).toEqual(result.structuredContent);
+      expect(textOf(disabled)).toBe(textOf(result));
+    });
+
+    it('rejects a non-boolean flag before submission', () => {
+      const result = compareStructures.input.safeParse({ structures, include_alignment: 'all' });
+      expect(result.success).toBe(false);
+      expect(result.error?.issues[0]?.path).toEqual(['include_alignment']);
+    });
+
+    const second = {
+      regions: [[{ ...run, beg_seq_id: 131 }], [{ ...other, beg_seq_id: 36, length: 15 }]],
+      transformations: [moved, reference],
+    };
+    const ticket = { a: '4HHB', b: '1CRN', uuid: 'job-1CRN' };
+    it.each([false, true])(
+      'round-trips every block and both axes (reverse resume: %s)',
+      async (resume) => {
+        serve(accepted, () => poll([{ ...block, summary }, second], resume));
+        const result = await runToolContract(compareStructures, {
+          structures: resume ? structures.toReversed() : structures,
+          method: 'fatcat-flexible',
+          include_alignment: true,
+          ...(resume ? { resume: [ticket] } : {}),
+        });
+        expect(result.structuredContent).toMatchObject({
+          pairs: [{ ...ticket, status: 'complete', rmsd: 1.85, alignment: [block, second] }],
+        });
+        const json = textOf(result)
+          .split('\n')
+          .find((line) => line.startsWith('{'));
+        expect(JSON.parse(json ?? 'null')).toEqual({
+          a: '4HHB',
+          b: '1CRN',
+          alignment: [block, second],
+        });
+        expect(submitted).toEqual(resume ? [] : ['1CRN']);
+        expect(polls).toBe(1);
+      },
+    );
+
+    it('withholds unverified resume axes while keeping fallback labels and scores', async () => {
+      serve(accepted, () => poll([block], false));
+      const result = await runToolContract(compareStructures, {
+        structures: structures.toReversed(),
+        include_alignment: true,
+        resume: [ticket],
+      });
+      expect(result.structuredContent).toMatchObject({
+        pairs: [{ a: '1CRN', b: '4HHB', uuid: 'job-1CRN', status: 'complete', rmsd: 1.85 }],
+      });
+      expect(result.structuredContent).not.toHaveProperty('pairs.0.alignment');
+      expect(textOf(result)).not.toContain('transformations');
+      expect(textOf(result)).toContain('| 1CRN ↔ 4HHB | complete | — | 1.85 |');
+    });
+
+    it.each(
+      [
+        undefined,
+        null,
+        [],
+        [null],
+        [block, {}],
+        [{ ...block, regions: [[run]] }],
+        [{ ...block, regions: [[run], []] }],
+        [{ ...block, regions: [[run], [{ ...other, asym_id: '' }]] }],
+        [{ ...block, regions: [[run], [{ ...other, beg_seq_id: 0 }]] }],
+        [{ ...block, regions: [[run], [{ ...other, beg_index: -1 }]] }],
+        [{ ...block, regions: [[run], [{ ...other, length: 0 }]] }],
+        [{ ...block, transformations: [reference] }],
+        [{ ...block, transformations: [reference, moved, moved] }],
+        [block, { ...second, transformations: [reference, moved.slice(1)] }],
+        [{ ...block, transformations: [reference, ['0', ...moved.slice(1)]] }],
+      ].map((value) => ({ value })),
+    )('omits unusable blocks without losing a sibling (%#)', async ({ value }) => {
+      serve(accepted, (req) =>
+        new URL(req.url).searchParams.get('uuid') === 'job-1CRN'
+          ? poll(value)
+          : poll([block], false),
+      );
+      const result = await runToolContract(compareStructures, {
+        structures: [...structures, { pdb_id: '2HHB' }],
+        include_alignment: true,
+      });
+      expect(result.structuredContent).toMatchObject({
+        pairs: [
+          { ...ticket, status: 'complete', rmsd: 1.85 },
+          { b: '2HHB', status: 'complete', alignment: [block] },
+        ],
+      });
+      expect(result.structuredContent).not.toHaveProperty('pairs.0.alignment');
+      expect(textOf(result)).toContain('| 4HHB ↔ 1CRN | complete | — | 1.85 |');
+      expect(
+        textOf(result)
+          .split('\n')
+          .filter((line) => line.startsWith('{')),
+      ).toEqual([JSON.stringify({ a: '4HHB', b: '2HHB', alignment: [block] })]);
+    });
   });
 
   it('fails a pair whose submit never answers at its 30 s attempt timeout, inside the budget, sending it once', async () => {

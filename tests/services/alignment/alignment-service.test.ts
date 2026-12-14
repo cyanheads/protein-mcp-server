@@ -450,6 +450,27 @@ const ECHO_PAYLOAD = JSON.stringify({
 });
 
 describe('AlignmentService — the job record echoed by the results poll', () => {
+  it('keeps the first result’s block list separate from the pair summary (#111)', async () => {
+    fetchResponseMock.mockResolvedValue(
+      Response.json({
+        results: [
+          {
+            summary: { scores: [{ type: 'RMSD', value: 1.85 }] },
+            structure_alignment: [{ summary: { scores: [{ type: 'RMSD', value: 2.33 }] } }],
+          },
+          { structure_alignment: [] },
+        ],
+      }),
+    );
+    const out = await service().resumePair('job-1', 1000, createMockContext());
+    expect(out).toEqual({
+      status: 'complete',
+      uuid: 'job-1',
+      scores: { rmsd: 1.85 },
+      rawAlignment: [{ summary: { scores: [{ type: 'RMSD', value: 2.33 }] } }],
+    });
+  });
+
   it.each([
     ['resumePair', () => service().resumePair('job-1', 1000, createMockContext())],
     [

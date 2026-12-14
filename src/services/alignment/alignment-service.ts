@@ -63,13 +63,14 @@ export interface AlignmentJob {
  * was submitted, so the job can still be resumed.
  */
 export type PairOutcome =
-  | { status: 'complete'; uuid: string; scores: PairScores; job?: AlignmentJob }
+  | ({ status: 'complete'; uuid: string } & PolledResult)
   | { status: 'computing'; uuid: string }
   | { status: 'failed'; error: string; uuid?: string };
 
-/** A completed poll: the row's scores plus the job record, when echoed. */
+/** Only the opt-in consumer parses blocks, once it knows which job axes it can label. */
 interface PolledResult {
   job?: AlignmentJob;
+  rawAlignment?: unknown;
   scores: PairScores;
 }
 
@@ -184,7 +185,16 @@ export class AlignmentService {
     const first = raw.results?.[0];
     if (!first) return { ready: false };
     const job = parseJob(raw.meta?.alignment_method, first.structures);
-    return { ready: true, value: { scores: normalizeScores(first), ...(job ? { job } : {}) } };
+    return {
+      ready: true,
+      value: {
+        scores: normalizeScores(first),
+        ...(job ? { job } : {}),
+        ...(first.structure_alignment !== undefined
+          ? { rawAlignment: first.structure_alignment }
+          : {}),
+      },
+    };
   }
 }
 
@@ -297,6 +307,7 @@ interface RawQueryStructure {
 }
 
 interface RawAlignmentResult {
+  structure_alignment?: unknown;
   /** The submitted pair, in submitted order. */
   structures?: unknown;
   summary?: {
