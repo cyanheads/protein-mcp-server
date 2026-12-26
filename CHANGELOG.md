@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.9.3](changelog/0.9.x/0.9.3.md) — 2026-12-25
+
+Clarify BIRD (PRD_*) guidance in structure search and binding-site misses, add ligand/UniProt/pdbId input aliases, and accept list include in protein_get_annotations.
+
 ## [0.9.2](changelog/0.9.x/0.9.2.md) — 2026-12-14
 
 Look up structures and annotations by UniProtKB entry name, find BIRD deposits across entity types and read ligand weights and alignment blocks.
