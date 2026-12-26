@@ -317,8 +317,8 @@ export const getStructure = tool('protein_get_structure', {
         `List every chain ID of each polymer entity. Off by default: authAsymIds and labelAsymIds hold an entity's first ${CHAIN_LIST_CAP} chains, and chainCount its full count. Applies to source experimental; the other sources return no polymer entities.`,
       ),
   }),
-  // The sibling tools name a PDB entry pdb_id; a lone string is wrapped into ids.
-  inputAliases: { pdb_id: 'ids', id: 'ids', identifier: 'ids' },
+  // The sibling tools name a PDB entry pdb_id (and case-fold pdbId); a lone string is wrapped into ids.
+  inputAliases: { pdb_id: 'ids', pdbId: 'ids', id: 'ids', identifier: 'ids' },
 
   output: z.object({
     structures: z

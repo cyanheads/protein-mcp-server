@@ -3901,14 +3901,14 @@ describe('protein_get_structure ids aliases (#104)', () => {
     isError?: boolean;
     structuredContent: {
       structures?: Array<{ id: string }>;
-      error?: { code: number; data: { recovery?: { hint: string } } };
+      error?: { code: number; message?: string; data: { recovery?: { hint: string } } };
     };
     content: Array<{ type: string; text: string }>;
   };
   // Through the contract runner, which applies input aliases as a client call does.
   const call = async (args: Record<string, unknown>) =>
     (await runToolContract(getStructure, args as never)) as Result;
-  const ALIASES = ['pdb_id', 'id', 'identifier'];
+  const ALIASES = ['pdb_id', 'pdbId', 'id', 'identifier'];
 
   beforeEach(() => {
     getEntries.mockImplementation(async (ids: string[]) => ids.map((id) => experimentalMeta(id)));
@@ -3928,35 +3928,78 @@ describe('protein_get_structure ids aliases (#104)', () => {
     },
   );
 
-  it('passes an array sent under an alias through, resolving every ID', async () => {
-    const result = await call({ pdb_id: ['4HHB', '1CRN'] });
-    expect(result.structuredContent.structures?.map((s) => s.id)).toEqual(['4HHB', '1CRN']);
-  });
+  it.each(['pdb_id', 'pdbId'])(
+    'passes an array sent under %s through, resolving every ID',
+    async (alias) => {
+      const viaIds = await call({ ids: ['4HHB', '1CRN'] });
+      const viaAlias = await call({ [alias]: ['4HHB', '1CRN'] });
+
+      expect(viaAlias.isError).toBeFalsy();
+      expect(viaAlias.structuredContent).toEqual(viaIds.structuredContent);
+      expect(viaAlias.content).toEqual(viaIds.content);
+      expect(viaAlias.structuredContent.structures?.map((s) => s.id)).toEqual(['4HHB', '1CRN']);
+    },
+  );
 
   it.each([
-    [{ pdb_id: '4HHB', ids: ['1CRN'] }, 'pdb_id is an alias of ids; send one of them, not both.'],
+    [
+      { pdb_id: '4HHB', ids: ['1CRN'] },
+      'Unrecognized key: "pdb_id"',
+      'pdb_id is an alias of ids; send one of them, not both.',
+    ],
+    [
+      { pdbId: '4HHB', ids: ['1CRN'] },
+      'Unrecognized key: "pdbId"',
+      'pdbId is an alias of ids; send one of them, not both.',
+    ],
+    [
+      { pdb_id: '4HHB', pdbId: '1CRN' },
+      'Unrecognized key: "pdbId"',
+      'pdb_id and pdbId are aliases of ids; send one of them, not both. Validated pdb_id as ids.',
+    ],
     [
       { id: '4HHB', identifier: '1UBQ', ids: ['1CRN'] },
+      'Unrecognized keys: "id", "identifier"',
       'id and identifier are aliases of ids; send only one of them.',
     ],
-  ])('rejects aliases sent beside ids: %j', async (args, hint) => {
-    const result = await call(args);
+  ])(
+    'rejects aliases sent beside ids or another alias: %j',
+    async (args, messageFragment, hint) => {
+      const result = await call(args);
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent.error).toMatchObject({
+        code: -32602,
+        message: expect.stringContaining(messageFragment),
+        data: { recovery: { hint } },
+      });
+      expect(result.content.map((b) => b.text).join('\n')).toContain(hint);
+      expect(getEntries).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps uniprot rejected as an unknown key (#104)', async () => {
+    const result = await call({ uniprot: 'P69905' });
 
     expect(result.isError).toBe(true);
     expect(result.structuredContent.error).toMatchObject({
       code: -32602,
-      data: { recovery: { hint } },
+      message: expect.stringContaining('Unrecognized key: "uniprot"'),
     });
-    expect(result.content.map((b) => b.text).join('\n')).toContain(hint);
+    expect(result.structuredContent.error?.data.recovery?.hint).not.toContain('alias');
     expect(getEntries).not.toHaveBeenCalled();
   });
 
   it('advertises no alias key in the input schema', () => {
     const schema = z.toJSONSchema(getStructure.input, { io: 'input' }) as {
+      additionalProperties?: unknown;
       properties: Record<string, unknown>;
       required?: string[];
     };
-    for (const alias of ALIASES) expect(schema.properties).not.toHaveProperty(alias);
+    expect(schema.additionalProperties).toBe(false);
+    for (const alias of [...ALIASES, 'uniprot']) {
+      expect(schema.properties).not.toHaveProperty(alias);
+    }
     expect(schema.required).toEqual(['ids']);
   });
 });
