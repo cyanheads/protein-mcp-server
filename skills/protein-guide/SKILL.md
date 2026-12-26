@@ -4,7 +4,7 @@ description: Identifier chains and gates for the protein_* tools - which ID each
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.2"
+  version: "1.3"
 ---
 
 ## Scope
@@ -24,7 +24,7 @@ Not here: fetching a protein's sequence, resolving a gene or protein name to a U
 | UniProtKB entry name | `HBA_HUMAN` | a UniProtKB record | `protein_find_similar`, `protein_get_annotations`, `protein_get_structure` (`predicted` or `best_available`). Pass the resolved accession to `af://` |
 | Picked PDB entry | `pdbId` | `best_available` records | `protein_get_structure` with source `experimental`, for entities, chains, and ligands |
 | CCD component | `STI`, `HEM` | `find_ligand` `compId`; `ligands[].compId` | `structures_with_ligand`, `binding_site`, the ligand filter of `protein_search_structures` |
-| BIRD molecule | `PRD_000142` | `find_ligand` `compId` | `structures_with_ligand`. Check `birdEntities` for how each entry represents the molecule |
+| BIRD molecule | `PRD_000142` | `find_ligand` `compId` | `structures_with_ligand` only (not `protein_search_structures` `ligand`, which takes bound CCD IDs only). Check `birdEntities` for how each entry represents the molecule |
 
 `AF_` with an underscore is RCSB's computed-model ID; `AF-` with a hyphen is AlphaFold DB's entry ID. Each goes under the source its row names.
 
@@ -64,7 +64,7 @@ Chain IDs come in two namespaces, both case-sensitive:
 
 **Homologs.** By sequence for identity and E-value; by structure (Foldseek) for fold similarity across PDB and predicted databases. A multichain entry runs one Foldseek query per chain and takes no `chain`: page its queries with the ticket, or search from the UniProt accession, which submits that protein's AlphaFold DB model.
 
-**Ligand to pocket.** If `find_ligand` returns a BIRD ID, use `structures_with_ligand` to find its deposited forms. `binding_site` takes a bound component ID. For 1PFE, `birdEntities` supplies `QUI` for the non-polymer part. For 1CWA, the polymer chain `PRD_000142` has no contacts available through this tool. Missing entity metadata leaves the form unknown. For a CCD ID, use `structures_with_ligand` or add filters with `protein_search_structures`. `binding_site` gives contacting residues in both numbering systems. Pass the entry and a residue’s `authAsymId` as `chain` to `protein_get_annotations` for the accession and features.
+**Ligand to pocket.** If `find_ligand` returns a BIRD ID, use `structures_with_ligand` to find its deposited forms (`protein_search_structures` `ligand` accepts bound CCD IDs only). `binding_site` takes a bound CCD component ID; passing a `PRD_*` ID directly identifies any selectable non-polymer `compId`(s) on that entry (`1PFE` / `PRD_000491` names `QUI`, `5JB9` / `PRD_000020` names `0G6`), notes when the entry holds only a polymer chain (`1CWA` / `PRD_000142`), and points unmatched or branched BIRD IDs (`5LSV` / `PRD_900001`) to `structures_with_ligand`. Missing entity metadata leaves the form unknown. For a CCD ID, use `structures_with_ligand` or add filters with `protein_search_structures`. `binding_site` gives contacting residues in both numbering systems. Pass the entry and a residue’s `authAsymId` as `chain` to `protein_get_annotations` for the accession and features.
 
 **Align specific chains.** `protein_get_structure` (source `experimental`) or `pdb://` for the entry; choose the entity by `entityId` or description, and pass one of its `labelAsymIds` as the `chain`. From a sequence hit, match its `entityId`; from a `pdb100` Foldseek hit, take the entity whose `authAsymIds` hold the hit's `chain` (suffix dropped). Request `include_alignment` on each call that needs blocks, including resumes. Read the two sides in the returned `a`, `b` order. Each side can split its aligned span into a different number of runs, so pairing `regions` by array index can mislabel residues. Keep each block’s two matrices together.
 
