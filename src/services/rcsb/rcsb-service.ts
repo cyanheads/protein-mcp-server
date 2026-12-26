@@ -30,6 +30,7 @@ import type {
   FacetBucket,
   FacetDimension,
   LigandMeta,
+  NonpolymerBirdComponent,
   PolymerEntityMeta,
   PolymerLigand,
   ProteinEntitySummary,
@@ -592,12 +593,25 @@ export class RcsbService {
       sites.push(...entitySites.sort(compareLigandInstances));
     }
     if (sites.length > 0) return { kind: 'found', sites };
+    const seenBirdComps = new Set<string>();
+    const nonpolymerBirdComponents: NonpolymerBirdComponent[] = [];
+    for (const e of nonpolymers) {
+      const ids = e.rcsb_nonpolymer_entity_container_identifiers;
+      const comp = ids?.nonpolymer_comp_id;
+      const prd = ids?.prd_id;
+      if (!comp || !prd) continue;
+      const key = `${prd.toUpperCase()}\0${comp.toUpperCase()}`;
+      if (seenBirdComps.has(key)) continue;
+      seenBirdComps.add(key);
+      nonpolymerBirdComponents.push({ compId: comp, prdId: prd });
+    }
     return {
       kind: 'no_contacts',
       heldComponents: nonpolymers.flatMap((e) => {
         const id = e.rcsb_nonpolymer_entity_container_identifiers?.nonpolymer_comp_id;
         return id ? [id] : [];
       }),
+      nonpolymerBirdComponents,
       polymerLigands: byEntityNumber(entry.polymer_entities).flatMap((e): PolymerLigand[] => {
         const ids = e.rcsb_polymer_entity_container_identifiers;
         if (!e.rcsb_id || !ids?.prd_id) return [];
@@ -1574,7 +1588,10 @@ interface RawSequenceEntry {
 interface RawBindingEntry {
   nonpolymer_entities?: Array<{
     rcsb_id?: string;
-    rcsb_nonpolymer_entity_container_identifiers?: { nonpolymer_comp_id?: string };
+    rcsb_nonpolymer_entity_container_identifiers?: {
+      nonpolymer_comp_id?: string;
+      prd_id?: string | null;
+    };
     nonpolymer_entity_instances?: Array<{
       rcsb_nonpolymer_entity_instance_container_identifiers?: {
         auth_asym_id?: string;
@@ -1685,7 +1702,7 @@ const BINDING_SITE_QUERY = `query BindingSite($id: String!) {
     }
     nonpolymer_entities {
       rcsb_id
-      rcsb_nonpolymer_entity_container_identifiers { nonpolymer_comp_id }
+      rcsb_nonpolymer_entity_container_identifiers { nonpolymer_comp_id prd_id }
       nonpolymer_entity_instances {
         rcsb_nonpolymer_entity_instance_container_identifiers { auth_asym_id auth_seq_id }
         rcsb_target_neighbors { target_asym_id target_comp_id target_seq_id target_auth_seq_id distance }

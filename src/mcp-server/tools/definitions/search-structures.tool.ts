@@ -8,6 +8,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig, MAX_FACET_BUCKETS } from '@/config/server-config.js';
 import { buildFacetSpec, FACET_DIMENSION_NAMES } from '@/services/rcsb/facets.js';
 import {
@@ -46,6 +47,17 @@ const ZERO_HIT_NOTICE = {
 /** Zero-hit pointer for a ligand filter, which matches one exact component ID and nothing near it. */
 const LIGAND_ZERO_HIT_NOTICE =
   'The ligand filter matches one exact chemical component ID held as a bound copy; resolve a ligand name to its ID, or confirm an ID, with protein_track_ligands mode "find_ligand".';
+
+/**
+ * Zero-hit pointer when the ligand filter received a BIRD ID (`PRD_*`): the
+ * filter accepts bound CCD component IDs only, so sending the caller back to
+ * `find_ligand` would loop. Route to `structures_with_ligand` (or a non-polymer
+ * `compId` from its `birdEntities`) instead.
+ */
+function birdLigandZeroHitNotice(prdId: string): string {
+  const named = escapeMarkdownInline(prdId);
+  return `${named} is a BIRD ID (PRD_*), and the ligand filter accepts bound CCD component IDs only. Use protein_track_ligands mode "structures_with_ligand" with comp_id "${named}" to find entries containing it, or pass a non-polymer compId from its birdEntities here.`;
+}
 
 /**
  * Filters that select on data no computed model carries, with what each selects
@@ -94,18 +106,29 @@ function zeroHitNotice(
   },
   answeredAlone: ContentType | undefined,
 ): string {
+  const normalizedLigand = input.ligand?.trim().toUpperCase();
+  const birdLigand = normalizedLigand?.startsWith('PRD_') ? normalizedLigand : undefined;
   const experimentalOnly = EXPERIMENTAL_ONLY_FILTERS.filter(
     ([name]) => input[name] !== undefined && input[name] !== '',
   );
   if (input.content_type === 'predicted' && experimentalOnly.length > 0) {
-    return computedModelNotice(experimentalOnly);
+    return [
+      computedModelNotice(experimentalOnly),
+      birdLigand ? birdLigandZeroHitNotice(birdLigand) : undefined,
+    ]
+      .filter(Boolean)
+      .join(' ');
   }
   return [
     answeredAlone
       ? `No ${UNIVERSE_NAMES[answeredAlone].hits} matched.`
       : ZERO_HIT_NOTICE[input.content_type],
     input.organism ? oneWordOrganismNotice(input.organism) : undefined,
-    input.ligand ? LIGAND_ZERO_HIT_NOTICE : undefined,
+    birdLigand
+      ? birdLigandZeroHitNotice(birdLigand)
+      : input.ligand
+        ? LIGAND_ZERO_HIT_NOTICE
+        : undefined,
   ]
     .filter(Boolean)
     .join(' ');
@@ -236,7 +259,7 @@ export const searchStructures = tool('protein_search_structures', {
       .string()
       .optional()
       .describe(
-        'Filter by bound ligand: an exact chemical component ID (e.g. "STI" for imatinib, "HEM"), in any letter case. Keeps structures holding the component as a bound (non-polymer) copy, not as a residue inside a polymer chain. Resolve a ligand name to its ID with protein_track_ligands mode "find_ligand". Computed models carry no ligands, so under content_type "predicted" this filter matches nothing.',
+        'Filter by bound ligand: an exact CCD chemical component ID only (e.g. "STI" for imatinib, "HEM"), in any letter case — BIRD IDs (PRD_*) do not match here. Keeps structures holding the component as a bound (non-polymer) copy, not as a residue inside a polymer chain. Resolve a ligand name to its ID with protein_track_ligands mode "find_ligand"; for a BIRD ID (PRD_*), use protein_track_ligands mode "structures_with_ligand" instead (or pass a non-polymer compId from its birdEntities). Computed models carry no ligands, so under content_type "predicted" this filter matches nothing.',
       ),
     min_identity: z
       .number()
@@ -273,6 +296,8 @@ export const searchStructures = tool('protein_search_structures', {
       .default(0)
       .describe('Zero-based result offset. Combine with limit to retrieve later pages.'),
   }),
+  // Sibling tools and results name a bound ligand component comp_id / compId / ligand_id / ligandId.
+  inputAliases: { comp_id: 'ligand', compId: 'ligand', ligand_id: 'ligand', ligandId: 'ligand' },
 
   output: z.object({
     hits: z

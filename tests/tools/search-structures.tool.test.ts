@@ -20,6 +20,7 @@
  * @module tests/tools/search-structures.tool.test
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -1218,6 +1219,9 @@ describe('protein_search_structures filters (#86, #95)', () => {
     expect(organism.description).toMatch(/common name/);
     expect(organism.description).toMatch(/taxon ID/);
     expect(ligand.description).toMatch(/find_ligand/);
+    expect(ligand.description).toMatch(/CCD/i);
+    expect(ligand.description).toMatch(/PRD_\*/);
+    expect(ligand.description).toMatch(/structures_with_ligand/);
   });
 
   it('states that an active organism or method filter constrains its own facet (#86)', () => {
@@ -1248,13 +1252,78 @@ describe('protein_search_structures filters (#86, #95)', () => {
 
   it('points a zero-hit ligand search at find_ligand on both surfaces (#95)', async () => {
     for (const content_type of ['experimental', 'all'] as const) {
+      for (const ligand of ['ZZZQQ', 'PR', 'PRD']) {
+        search.mockResolvedValue({ total: 0, hits: [] });
+        const result = await run({ query: 'SYK', ligand, content_type });
+        const notice = String(result.structuredContent.notice);
+        expect(notice).toMatch(/^No (experimental )?structures matched/);
+        expect(notice).toContain('protein_track_ligands mode "find_ligand"');
+        expect(notice).not.toMatch(/structures_with_ligand/);
+        expect(allText(result)).toContain('protein_track_ligands mode "find_ligand"');
+      }
+    }
+  });
+
+  it.each([
+    ['PRD_000142', 'experimental'],
+    [' prd_000142 ', 'experimental'],
+    ['PRD_000142', 'all'],
+    [' prd_000142 ', 'all'],
+  ] as const)(
+    'routes a zero-hit BIRD ligand %s under %s to structures_with_ligand instead of find_ligand (#114)',
+    async (ligand, content_type) => {
       search.mockResolvedValue({ total: 0, hits: [] });
-      const result = await run({ query: 'SYK', ligand: 'ZZZQQ', content_type });
+      const result = await run({ ligand, content_type });
       const notice = String(result.structuredContent.notice);
       expect(notice).toMatch(/^No (experimental )?structures matched/);
-      expect(notice).toContain('protein_track_ligands mode "find_ligand"');
-      expect(allText(result)).toContain('protein_track_ligands mode "find_ligand"');
+      expect(notice).toContain('PRD_000142');
+      expect(notice).toMatch(/CCD component IDs only/);
+      expect(notice).toContain('protein_track_ligands mode "structures_with_ligand"');
+      expect(notice).toContain('birdEntities');
+      expect(notice).not.toMatch(/find_ligand/);
+      const text = allText(result);
+      expect(text).toContain('protein_track_ligands mode "structures_with_ligand"');
+      expect(text).toContain('birdEntities');
+      expect(text).not.toMatch(/find_ligand/);
+    },
+  );
+
+  it('appends the BIRD note alongside computedModelNotice under predicted content (#114)', async () => {
+    for (const extra of [{}, { method: 'cryo-EM' }]) {
+      buildThenReturn({ total: 0, hits: [] });
+      const result = await run({ ...extra, ligand: ' prd_000142 ', content_type: 'predicted' });
+      const notice = String(result.structuredContent.notice);
+      expect(notice).toContain('bound ligands');
+      expect(notice).toMatch(/content_type to "experimental" or "all"/);
+      expect(notice).toContain('PRD_000142');
+      expect(notice).toMatch(/CCD component IDs only/);
+      expect(notice).toContain('protein_track_ligands mode "structures_with_ligand"');
+      expect(notice).toContain('birdEntities');
+      expect(notice).not.toMatch(/find_ligand/);
+      expect(allText(result)).toContain('protein_track_ligands mode "structures_with_ligand"');
     }
+  });
+
+  it('composes organism and method filters with the BIRD zero-hit notice without pointing to find_ligand (#114)', async () => {
+    buildThenReturn({ total: 0, hits: [] });
+    const result = await run({
+      organism: 'Zika',
+      method: 'cryo-EM',
+      ligand: 'PRD_000142',
+      content_type: 'experimental',
+    });
+    const notice = String(result.structuredContent.notice);
+    expect(notice).toContain('organism "Zika" matches only a taxon');
+    expect(notice).toContain('protein_track_ligands mode "structures_with_ligand"');
+    expect(notice).not.toMatch(/find_ligand/);
+  });
+
+  it('escapes markdown characters in a malformed BIRD ligand echoed in the zero-hit notice (#114)', async () => {
+    search.mockResolvedValue({ total: 0, hits: [] });
+    const result = await run({ ligand: 'PRD_*bad*', content_type: 'experimental' });
+    const notice = String(result.structuredContent.notice);
+    expect(notice).toContain('PRD\\_\\*BAD\\*');
+    expect(notice).not.toMatch(/find_ligand/);
   });
 
   it('adds no find_ligand pointer without a ligand or when the ligand search matched (#95)', async () => {
@@ -1885,5 +1954,117 @@ describe('protein_search_structures sequence search over both universes (#96)', 
       expect(allText(result)).toMatch(/was aborted/);
       expect(allText(result)).not.toContain('4HHB');
     });
+  });
+});
+
+describe('protein_search_structures ligand aliases (#115)', () => {
+  type AliasResult = {
+    isError?: boolean;
+    structuredContent: {
+      hits?: Array<{ id: string }>;
+      notice?: string;
+      error?: {
+        code: number;
+        message?: string;
+        data: { recovery?: { hint: string } };
+      };
+    };
+    content: Array<{ type: string; text: string }>;
+  };
+
+  const call = async (args: Record<string, unknown>) =>
+    (await runToolContract(searchStructures, args as never)) as AliasResult;
+
+  const textOf = (result: AliasResult) => result.content.map((b) => b.text).join('\n');
+  const ALIASES = ['comp_id', 'compId', 'ligand_id', 'ligandId'] as const;
+
+  it.each(ALIASES)(
+    'accepts %s with identical structuredContent and content[] to ligand',
+    async (alias) => {
+      search.mockResolvedValue({ total: 1, hits: [{ id: '3K5V', score: 1 }] });
+      getEntries.mockResolvedValue([
+        {
+          id: '3K5V',
+          title: 'ABL1 kinase with imatinib',
+          methods: ['X-RAY DIFFRACTION'],
+          resolution: 1.74,
+          organisms: ['Homo sapiens'],
+        },
+      ]);
+
+      const canonical = await call({ ligand: 'STI', content_type: 'experimental', limit: 2 });
+      const aliased = await call({ [alias]: 'STI', content_type: 'experimental', limit: 2 });
+
+      expect(canonical.isError).toBeFalsy();
+      expect(aliased.isError).toBeFalsy();
+      expect(aliased.structuredContent).toEqual(canonical.structuredContent);
+      expect(aliased.content).toEqual(canonical.content);
+      expect(search.mock.calls.map(([params]) => params.ligand)).toEqual(['STI', 'STI']);
+    },
+  );
+
+  it('combines compId with BIRD ID zero-hit guidance (#114, #115)', async () => {
+    search.mockResolvedValue({ total: 0, hits: [] });
+
+    const canonical = await call({ ligand: 'PRD_000142', content_type: 'experimental' });
+    const aliased = await call({ compId: 'PRD_000142', content_type: 'experimental' });
+
+    expect(canonical.isError).toBeFalsy();
+    expect(aliased.isError).toBeFalsy();
+    expect(aliased.structuredContent).toEqual(canonical.structuredContent);
+    expect(aliased.content).toEqual(canonical.content);
+    expect(aliased.structuredContent.notice).toContain('PRD_000142 is a BIRD ID');
+    expect(aliased.structuredContent.notice).toContain('structures_with_ligand');
+    expect(search.mock.calls.map(([params]) => params.ligand)).toEqual([
+      'PRD_000142',
+      'PRD_000142',
+    ]);
+  });
+
+  it.each([
+    [
+      { ligand: 'STI', comp_id: 'HEM' },
+      'comp_id',
+      'comp_id is an alias of ligand; send one of them, not both.',
+    ],
+    [
+      { ligand: 'STI', compId: 'HEM' },
+      'compId',
+      'compId is an alias of ligand; send one of them, not both.',
+    ],
+    [
+      { comp_id: 'STI', ligandId: 'HEM' },
+      'ligandId',
+      'comp_id and ligandId are aliases of ligand; send one of them, not both. Validated comp_id as ligand.',
+    ],
+    [
+      { ligand_id: 'STI', ligandId: 'HEM' },
+      'ligandId',
+      'ligand_id and ligandId are aliases of ligand; send one of them, not both. Validated ligand_id as ligand.',
+    ],
+  ])(
+    'rejects alias conflict %j with -32602 and collision hint',
+    async (args, rejectedKey, hint) => {
+      const result = await call(args);
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent.error).toMatchObject({
+        code: -32602,
+        message: expect.stringContaining(`Unrecognized key: "${rejectedKey}"`),
+        data: { recovery: { hint } },
+      });
+      expect(textOf(result)).toContain(hint);
+      expect(search).not.toHaveBeenCalled();
+    },
+  );
+
+  it('leaves the advertised tools/list input schema unchanged', () => {
+    const schema = z.toJSONSchema(searchStructures.input, { io: 'input' }) as {
+      additionalProperties?: unknown;
+      properties: Record<string, unknown>;
+    };
+    expect(schema.additionalProperties).toBe(false);
+    expect(schema.properties).toHaveProperty('ligand');
+    for (const alias of ALIASES) expect(schema.properties).not.toHaveProperty(alias);
   });
 });

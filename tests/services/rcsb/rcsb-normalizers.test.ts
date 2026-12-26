@@ -1164,6 +1164,7 @@ describe('RcsbService.getBindingSites', () => {
     expect(await service().getBindingSites('4HHB', undefined, createMockContext())).toEqual({
       kind: 'no_contacts',
       heldComponents: ['HEM'],
+      nonpolymerBirdComponents: [],
       polymerLigands: [],
     });
   });
@@ -1216,6 +1217,7 @@ describe('RcsbService.getBindingSites', () => {
     expect(await service().getBindingSites('4HHB', 'ATP', createMockContext())).toEqual({
       kind: 'no_contacts',
       heldComponents: ['HEM', 'PO4'],
+      nonpolymerBirdComponents: [],
       polymerLigands: [],
     });
   });
@@ -1255,6 +1257,7 @@ describe('RcsbService.getBindingSites', () => {
     expect(await service().getBindingSites('1CWA', undefined, createMockContext())).toEqual({
       kind: 'no_contacts',
       heldComponents: [],
+      nonpolymerBirdComponents: [],
       polymerLigands: [
         {
           entityId: '1CWA_2',
@@ -1303,6 +1306,7 @@ describe('RcsbService.getBindingSites', () => {
     expect(await service().getBindingSites('9XYZ', undefined, createMockContext())).toEqual({
       kind: 'no_contacts',
       heldComponents: ['CL'],
+      nonpolymerBirdComponents: [],
       polymerLigands: [
         {
           entityId: '9XYZ_2',
@@ -1315,7 +1319,7 @@ describe('RcsbService.getBindingSites', () => {
     });
   });
 
-  it('selects each polymer entity’s ID, description, BIRD ID, and author chains in the binding-site query (#105)', async () => {
+  it('selects each polymer entity’s ID, description, BIRD ID, and author chains plus nonpolymer prd_id in the binding-site query (#105, #114)', async () => {
     fetchJsonMock.mockResolvedValue(gql({ entry: null }));
     await service().getBindingSites('1CWA', undefined, createMockContext());
     expect(fetchJsonMock).toHaveBeenCalledTimes(1);
@@ -1324,6 +1328,295 @@ describe('RcsbService.getBindingSites', () => {
     expect(query).toMatch(
       /polymer_entities\s*\{\s*rcsb_id\s+rcsb_polymer_entity\s*\{\s*pdbx_description\s*\}\s*rcsb_polymer_entity_container_identifiers\s*\{\s*prd_id\s+auth_asym_ids\s*\}/,
     );
+    expect(query).toMatch(
+      /nonpolymer_entities\s*\{\s*rcsb_id\s+rcsb_nonpolymer_entity_container_identifiers\s*\{\s*nonpolymer_comp_id\s+prd_id\s*\}/,
+    );
+  });
+
+  it('maps non-polymer BIRD components from live 1PFE (mixed polymer+nonpolymer) and 5JB9 (nonpolymer-only) fixtures in 1 request (#114)', async () => {
+    // Live 1PFE GraphQL response: echinomycin spans polymer 1PFE_2 and non-polymer QUI (1PFE_4).
+    const live1Pfe = {
+      entry: {
+        polymer_entities: [
+          {
+            rcsb_id: '1PFE_2',
+            rcsb_polymer_entity: { pdbx_description: 'ECHINOMYCIN' },
+            rcsb_polymer_entity_container_identifiers: {
+              prd_id: 'PRD_000491',
+              auth_asym_ids: ['B'],
+            },
+            polymer_entity_instances: [
+              {
+                rcsb_polymer_entity_instance_container_identifiers: {
+                  asym_id: 'B',
+                  auth_asym_id: 'B',
+                },
+              },
+            ],
+          },
+          {
+            rcsb_id: '1PFE_1',
+            rcsb_polymer_entity: { pdbx_description: "5'-D(*GP*CP*GP*TP*AP*CP*GP*C)-3'" },
+            rcsb_polymer_entity_container_identifiers: { prd_id: null, auth_asym_ids: ['A'] },
+            polymer_entity_instances: [
+              {
+                rcsb_polymer_entity_instance_container_identifiers: {
+                  asym_id: 'A',
+                  auth_asym_id: 'A',
+                },
+              },
+            ],
+          },
+        ],
+        nonpolymer_entities: [
+          {
+            rcsb_id: '1PFE_4',
+            rcsb_nonpolymer_entity_container_identifiers: {
+              nonpolymer_comp_id: 'QUI',
+              prd_id: 'PRD_000491',
+            },
+            nonpolymer_entity_instances: [
+              {
+                rcsb_nonpolymer_entity_instance_container_identifiers: {
+                  auth_asym_id: 'B',
+                  auth_seq_id: '9',
+                },
+                rcsb_target_neighbors: [
+                  {
+                    target_asym_id: 'B',
+                    target_comp_id: 'DSN',
+                    target_seq_id: 5,
+                    target_auth_seq_id: 5,
+                    distance: 1.365,
+                  },
+                ],
+              },
+            ],
+          },
+          {
+            rcsb_id: '1PFE_3',
+            rcsb_nonpolymer_entity_container_identifiers: {
+              nonpolymer_comp_id: 'CL',
+              prd_id: null,
+            },
+            nonpolymer_entity_instances: [
+              {
+                rcsb_nonpolymer_entity_instance_container_identifiers: {
+                  auth_asym_id: 'A',
+                  auth_seq_id: '20',
+                },
+                rcsb_target_neighbors: [
+                  {
+                    target_asym_id: 'A',
+                    target_comp_id: 'DC',
+                    target_seq_id: 8,
+                    target_auth_seq_id: 8,
+                    distance: 4.73,
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    };
+    fetchJsonMock.mockResolvedValueOnce(gql(live1Pfe));
+    expect(await service().getBindingSites('1PFE', 'PRD_000491', createMockContext())).toEqual({
+      kind: 'no_contacts',
+      heldComponents: ['CL', 'QUI'],
+      nonpolymerBirdComponents: [{ compId: 'QUI', prdId: 'PRD_000491' }],
+      polymerLigands: [
+        {
+          entityId: '1PFE_2',
+          prdId: 'PRD_000491',
+          authAsymIds: ['B'],
+          description: 'ECHINOMYCIN',
+        },
+      ],
+    });
+    expect(fetchJsonMock).toHaveBeenCalledTimes(1);
+
+    // Passing the identified QUI returns its contacts.
+    fetchJsonMock.mockResolvedValueOnce(gql(live1Pfe));
+    const quiSites = sitesOf(await service().getBindingSites('1PFE', 'QUI', createMockContext()));
+    expect(quiSites).toHaveLength(1);
+    expect(quiSites[0]?.ligandCompId).toBe('QUI');
+
+    // Live 5JB9 GraphQL response: non-polymer-only BIRD PRD_000020 → 0G6 alongside CA and DMS.
+    fetchJsonMock.mockResolvedValueOnce(
+      gql({
+        entry: {
+          polymer_entities: [
+            {
+              rcsb_id: '5JB9_2',
+              rcsb_polymer_entity: { pdbx_description: 'Coagulation factor IX' },
+              rcsb_polymer_entity_container_identifiers: { prd_id: null, auth_asym_ids: ['S'] },
+            },
+            {
+              rcsb_id: '5JB9_1',
+              rcsb_polymer_entity: { pdbx_description: 'Coagulation factor IX' },
+              rcsb_polymer_entity_container_identifiers: { prd_id: null, auth_asym_ids: ['E'] },
+            },
+          ],
+          nonpolymer_entities: [
+            {
+              rcsb_id: '5JB9_3',
+              rcsb_nonpolymer_entity_container_identifiers: {
+                nonpolymer_comp_id: '0G6',
+                prd_id: 'PRD_000020',
+              },
+              nonpolymer_entity_instances: [
+                {
+                  rcsb_nonpolymer_entity_instance_container_identifiers: {
+                    auth_asym_id: 'S',
+                    auth_seq_id: '301',
+                  },
+                  rcsb_target_neighbors: [
+                    {
+                      target_asym_id: 'B',
+                      target_comp_id: 'SER',
+                      target_seq_id: 185,
+                      target_auth_seq_id: 195,
+                      distance: 1.379,
+                    },
+                  ],
+                },
+              ],
+            },
+            {
+              rcsb_id: '5JB9_5',
+              rcsb_nonpolymer_entity_container_identifiers: {
+                nonpolymer_comp_id: 'DMS',
+                prd_id: null,
+              },
+              nonpolymer_entity_instances: [],
+            },
+            {
+              rcsb_id: '5JB9_4',
+              rcsb_nonpolymer_entity_container_identifiers: {
+                nonpolymer_comp_id: 'CA',
+                prd_id: null,
+              },
+              nonpolymer_entity_instances: [],
+            },
+          ],
+        },
+      }),
+    );
+    expect(await service().getBindingSites('5JB9', 'PRD_000020', createMockContext())).toEqual({
+      kind: 'no_contacts',
+      heldComponents: ['0G6', 'CA', 'DMS'],
+      nonpolymerBirdComponents: [{ compId: '0G6', prdId: 'PRD_000020' }],
+      polymerLigands: [],
+    });
+  });
+
+  it('orders non-polymer BIRD components by entity number, deduplicates case-insensitively, and skips sparse entries (#114)', async () => {
+    fetchJsonMock.mockResolvedValueOnce(
+      gql({
+        entry: {
+          polymer_entities: [],
+          nonpolymer_entities: [
+            {
+              rcsb_id: '9XYZ_10',
+              rcsb_nonpolymer_entity_container_identifiers: {
+                nonpolymer_comp_id: 'CCC',
+                prd_id: 'PRD_000099',
+              },
+              nonpolymer_entity_instances: [],
+            },
+            {
+              rcsb_id: '9XYZ_5',
+              rcsb_nonpolymer_entity_container_identifiers: {
+                nonpolymer_comp_id: 'aaa',
+                prd_id: 'prd_000099',
+              },
+              nonpolymer_entity_instances: [],
+            },
+            {
+              rcsb_id: '9XYZ_3',
+              rcsb_nonpolymer_entity_container_identifiers: {
+                nonpolymer_comp_id: 'AAA',
+                prd_id: 'PRD_000099',
+              },
+              nonpolymer_entity_instances: [],
+            },
+            {
+              rcsb_id: '9XYZ_4',
+              rcsb_nonpolymer_entity_container_identifiers: {
+                nonpolymer_comp_id: 'BBB',
+                prd_id: 'PRD_000888',
+              },
+              nonpolymer_entity_instances: [],
+            },
+            {
+              rcsb_id: '9XYZ_6',
+              rcsb_nonpolymer_entity_container_identifiers: { prd_id: 'PRD_000099' },
+              nonpolymer_entity_instances: [],
+            },
+            {
+              rcsb_id: '9XYZ_7',
+              rcsb_nonpolymer_entity_container_identifiers: {
+                nonpolymer_comp_id: 'CL',
+                prd_id: null,
+              },
+              nonpolymer_entity_instances: [],
+            },
+          ],
+        },
+      }),
+    );
+    expect(await service().getBindingSites('9XYZ', 'PRD_000099', createMockContext())).toEqual({
+      kind: 'no_contacts',
+      heldComponents: ['AAA', 'BBB', 'aaa', 'CL', 'CCC'],
+      nonpolymerBirdComponents: [
+        { compId: 'AAA', prdId: 'PRD_000099' },
+        { compId: 'BBB', prdId: 'PRD_000888' },
+        { compId: 'CCC', prdId: 'PRD_000099' },
+      ],
+      polymerLigands: [],
+    });
+  });
+
+  it('returns empty nonpolymerBirdComponents for a branched BIRD entry (5LSV, #114)', async () => {
+    // Live 5LSV GraphQL response: PRD_900001 is a branched glycan; non-polymers ZN and NAG have prd_id: null.
+    fetchJsonMock.mockResolvedValueOnce(
+      gql({
+        entry: {
+          polymer_entities: [
+            {
+              rcsb_id: '5LSV_1',
+              rcsb_polymer_entity: { pdbx_description: 'AoAA13' },
+              rcsb_polymer_entity_container_identifiers: { prd_id: null, auth_asym_ids: ['A'] },
+            },
+          ],
+          nonpolymer_entities: [
+            {
+              rcsb_id: '5LSV_4',
+              rcsb_nonpolymer_entity_container_identifiers: {
+                nonpolymer_comp_id: 'ZN',
+                prd_id: null,
+              },
+              nonpolymer_entity_instances: [],
+            },
+            {
+              rcsb_id: '5LSV_3',
+              rcsb_nonpolymer_entity_container_identifiers: {
+                nonpolymer_comp_id: 'NAG',
+                prd_id: null,
+              },
+              nonpolymer_entity_instances: [],
+            },
+          ],
+        },
+      }),
+    );
+    expect(await service().getBindingSites('5LSV', 'PRD_900001', createMockContext())).toEqual({
+      kind: 'no_contacts',
+      heldComponents: ['NAG', 'ZN'],
+      nonpolymerBirdComponents: [],
+      polymerLigands: [],
+    });
   });
 
   /**

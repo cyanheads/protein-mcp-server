@@ -437,6 +437,14 @@ export const findSimilar = tool('protein_find_similar', {
   ],
 
   input: inputSchema,
+  // Common UniProt names and the accession / uniprotAccession keys sibling results emit.
+  inputAliases: {
+    uniprot_id: 'uniprot',
+    uniprotId: 'uniprot',
+    uniprot_accession: 'uniprot',
+    uniprotAccession: 'uniprot',
+    accession: 'uniprot',
+  },
   output: outputSchema,
   enrichment: enrichmentShape,
 

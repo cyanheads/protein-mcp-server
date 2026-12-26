@@ -16,7 +16,7 @@
  * @module tests/tools/get-annotations.tool.test
  */
 
-import type { Context } from '@cyanheads/mcp-ts-core';
+import { type Context, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import {
   createFetchMock,
@@ -41,7 +41,11 @@ vi.mock('@/services/rcsb/rcsb-service.js', () => ({
 }));
 
 import { getAnnotations } from '@/mcp-server/tools/definitions/get-annotations.tool.js';
-import { type AnnotationInclude, UniProtService } from '@/services/uniprot/uniprot-service.js';
+import {
+  type AnnotationInclude,
+  type AnnotationIncludeClass,
+  UniProtService,
+} from '@/services/uniprot/uniprot-service.js';
 
 const ctx = () => createMockContext({ errors: getAnnotations.errors });
 
@@ -63,6 +67,7 @@ type ContractError = {
     error: {
       code: number;
       data: { reason: string; recovery?: { hint: string } } & Record<string, unknown>;
+      message?: string;
     };
   };
 };
@@ -1314,5 +1319,569 @@ describe('protein_get_annotations accession status through the UniProt service (
     expect(interproRequests().map((c) => new URL(c.request.url).pathname)).toEqual([
       '/protein/UniProt/P84996/',
     ]);
+  });
+
+  describe('list include scoping, parity, and rejections (#116)', () => {
+    /** Trimmed live P04637 (TP53) UniProt capture — honors `fields` to mirror live scoping. */
+    const P04637_BASE = {
+      entryType: 'UniProtKB reviewed (Swiss-Prot)',
+      primaryAccession: 'P04637',
+      organism: { scientificName: 'Homo sapiens', taxonId: 9606 },
+      proteinDescription: {
+        recommendedName: { fullName: { value: 'Cellular tumor antigen p53' } },
+      },
+      genes: [{ geneName: { value: 'TP53' } }],
+      sequence: { length: 393, value: 'MEEPQSDPSVEPPLSQETFSDLWKLLPENNVLSPLPSQAMDDLMLSPDDIEQW' },
+    };
+    const P04637_FEATURES = [
+      {
+        type: 'Domain',
+        description: 'DNA-binding',
+        location: { start: { value: 102 }, end: { value: 292 } },
+      },
+      {
+        type: 'Binding site',
+        description: 'Zn(2+)',
+        location: { start: { value: 176 }, end: { value: 176 } },
+      },
+    ];
+    const P04637_VARIANTS = [
+      {
+        type: 'Natural variant',
+        location: { start: { value: 5 }, end: { value: 5 } },
+        description: 'in a sporadic cancer; somatic mutation; abolishes strongly phosphorylation',
+        featureId: 'VAR_044543',
+        alternativeSequence: { originalSequence: 'Q', alternativeSequences: ['H'] },
+      },
+      {
+        type: 'Natural variant',
+        location: { start: { value: 6 }, end: { value: 6 } },
+        description: 'in a sporadic cancer; somatic mutation; reduces interaction with ZNF385A',
+        featureId: 'VAR_044544',
+        alternativeSequence: { originalSequence: 'S', alternativeSequences: ['L'] },
+      },
+      {
+        type: 'Natural variant',
+        location: { start: { value: 7 }, end: { value: 7 } },
+        description: 'in a sporadic cancer; somatic mutation; dbSNP:rs587782646',
+        featureId: 'VAR_005851',
+        alternativeSequence: { originalSequence: 'D', alternativeSequences: ['H'] },
+      },
+    ];
+
+    /** Live-captured P04637 InterPro entries: one with GO terms, one with `go_terms: null`. */
+    const P04637_INTERPRO_ENTRIES = {
+      count: 2,
+      next: null,
+      previous: null,
+      results: [
+        {
+          metadata: {
+            accession: 'IPR011615',
+            name: 'p53, DNA-binding domain',
+            type: 'domain',
+            member_databases: { cdd: {}, pfam: {} },
+            go_terms: [
+              {
+                identifier: 'GO:0000976',
+                name: 'transcription cis-regulatory region binding',
+                category: { name: 'molecular_function' },
+              },
+            ],
+          },
+          proteins: [
+            {
+              accession: 'p04637',
+              entry_protein_locations: [
+                { fragments: [{ start: 100, end: 288, 'dc-status': 'CONTINUOUS' }] },
+              ],
+            },
+          ],
+        },
+        {
+          metadata: {
+            accession: 'IPR040926',
+            name: 'Cellular tumor antigen p53, transactivation domain 2',
+            type: 'domain',
+            member_databases: { pfam: {} },
+            go_terms: null,
+          },
+          proteins: [
+            {
+              accession: 'p04637',
+              entry_protein_locations: [
+                { fragments: [{ start: 35, end: 59, 'dc-status': 'CONTINUOUS' }] },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const routeP04637 = () =>
+      http.route(
+        {
+          match: on('uniprot.test', '/uniprotkb/P04637'),
+          respond: (req) => {
+            const fields = new URL(req.url).searchParams.get('fields')?.split(',') ?? [];
+            const features = [
+              ...(fields.includes('ft_domain') ? P04637_FEATURES : []),
+              ...(fields.includes('ft_variant') ? P04637_VARIANTS : []),
+            ];
+            return Response.json({ ...P04637_BASE, ...(features.length > 0 ? { features } : {}) });
+          },
+        },
+        { match: on('interpro.test', '/protein/UniProt/P04637/'), respond: proteinRecord(2) },
+        {
+          match: on('interpro.test', '/entry/interpro/protein/UniProt/P04637/'),
+          respond: () => Response.json(P04637_INTERPRO_ENTRIES),
+        },
+      );
+
+    const ftFieldsOf = (req: { fields: string | null }) =>
+      (req.fields?.split(',') ?? []).filter((f) => f.startsWith('ft_'));
+
+    it.each([
+      ['"domains,variants"', 'domains,variants', '"features"|"domains"|"variants"|"all"'],
+      ['"binding_sites"', 'binding_sites', '"features"|"domains"|"variants"|"all"'],
+      ['"interpro"', 'interpro', '"features"|"domains"|"variants"|"all"'],
+      ['[]', [], '>=1 items'],
+      ['[""]', [''], '"features"|"domains"|"variants"|"all"'],
+      ['["domains", "bad"]', ['domains', 'bad'], '"features"|"domains"|"variants"|"all"'],
+    ])(
+      'rejects invalid include %s with -32602 before any upstream call',
+      async (_label, include, expectedDetail) => {
+        const result = (await runToolContract(getAnnotations, {
+          uniprot: 'P04637',
+          include: include as never,
+        })) as ContractError;
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent.error.code).toBe(JsonRpcErrorCode.InvalidParams);
+        expect(result.structuredContent.error.message).toContain(expectedDetail);
+        expect(textOf(result)).toContain(expectedDetail.replaceAll('|', '\\|'));
+        expect(http.calls).toHaveLength(0);
+      },
+    );
+
+    it('["domains", "variants"] scopes UniProt to ft_variant, fetches InterPro, and omits features on both surfaces', async () => {
+      routeP04637();
+      const result = await runToolContract(getAnnotations, {
+        uniprot: 'P04637',
+        include: ['domains', 'variants'],
+      });
+      expect(result.isError).not.toBe(true);
+      const out = result.structuredContent as Record<string, unknown>;
+      expect(out).toMatchObject({
+        accession: 'P04637',
+        variantsTotal: 3,
+        domainsTotal: 2,
+      });
+      expect(out).not.toHaveProperty('features');
+      expect(out).not.toHaveProperty('featuresTotal');
+      expect((out.attribution as Array<{ source: string }>).map((a) => a.source)).toEqual([
+        'UniProt',
+        'InterPro',
+        'GO',
+      ]);
+
+      const text = textOf(result);
+      expect(text).toContain('### Variants (3 of 3)');
+      expect(text).toContain('### InterPro domains (2 of 2)');
+      expect(text).toContain('IPR011615');
+      expect(text).not.toContain('### Features');
+
+      const uReqs = uniprotRequests();
+      expect(uReqs).toHaveLength(1);
+      expect(ftFieldsOf(uReqs[0]!)).toEqual(['ft_variant']);
+      expect(interproRequests()).toHaveLength(2);
+    });
+
+    it('["features", "variants"] fetches both UniProt sets and makes 0 InterPro requests', async () => {
+      routeP04637();
+      const result = await runToolContract(getAnnotations, {
+        uniprot: 'P04637',
+        include: ['features', 'variants'],
+      });
+      expect(result.isError).not.toBe(true);
+      const out = result.structuredContent as Record<string, unknown>;
+      expect(out).toMatchObject({
+        accession: 'P04637',
+        featuresTotal: 2,
+        variantsTotal: 3,
+      });
+      expect(out).not.toHaveProperty('domains');
+      expect(out).not.toHaveProperty('domainsTotal');
+      expect((out.attribution as Array<{ source: string }>).map((a) => a.source)).toEqual([
+        'UniProt',
+      ]);
+
+      const text = textOf(result);
+      expect(text).toContain('### Features (2 of 2)');
+      expect(text).toContain('### Variants (3 of 3)');
+      expect(text).not.toContain('### InterPro domains');
+
+      const uReqs = uniprotRequests();
+      expect(uReqs).toHaveLength(1);
+      const ft = ftFieldsOf(uReqs[0]!);
+      expect(ft).toContain('ft_domain');
+      expect(ft).toContain('ft_variant');
+      expect(interproRequests()).toHaveLength(0);
+    });
+
+    it('["features", "domains"] omits ft_variant from UniProt, queries InterPro, and omits variants', async () => {
+      routeP04637();
+      const result = await runToolContract(getAnnotations, {
+        uniprot: 'P04637',
+        include: ['features', 'domains'],
+      });
+      expect(result.isError).not.toBe(true);
+      const out = result.structuredContent as Record<string, unknown>;
+      expect(out).toMatchObject({
+        accession: 'P04637',
+        featuresTotal: 2,
+        domainsTotal: 2,
+      });
+      expect(out).not.toHaveProperty('variants');
+      expect(out).not.toHaveProperty('variantsTotal');
+
+      const text = textOf(result);
+      expect(text).toContain('### Features (2 of 2)');
+      expect(text).toContain('### InterPro domains (2 of 2)');
+      expect(text).not.toContain('### Variants');
+
+      const uReqs = uniprotRequests();
+      expect(uReqs).toHaveLength(1);
+      const ft = ftFieldsOf(uReqs[0]!);
+      expect(ft).toContain('ft_domain');
+      expect(ft).not.toContain('ft_variant');
+      expect(interproRequests()).toHaveLength(2);
+    });
+
+    it('["features", "all"] fetches all classes identically to "all"', async () => {
+      routeP04637();
+      const listRes = await runToolContract(getAnnotations, {
+        uniprot: 'P04637',
+        include: ['features', 'all'],
+      });
+      const listFields = uniprotRequests()[0]?.fields;
+
+      http.reset();
+      routeP04637();
+      const singleRes = await runToolContract(getAnnotations, {
+        uniprot: 'P04637',
+        include: 'all',
+      });
+      const singleFields = uniprotRequests()[0]?.fields;
+
+      expect(listFields).toBe(singleFields);
+      expect(listRes.structuredContent).toEqual(singleRes.structuredContent);
+      expect(listRes.content).toEqual(singleRes.content);
+    });
+
+    it('["domains"] and ["domains", "domains"] match "domains" identically with base-only UniProt fields', async () => {
+      routeP04637();
+      const baseline = await runToolContract(getAnnotations, {
+        uniprot: 'P04637',
+        include: 'domains',
+      });
+      const baseFields = uniprotRequests()[0]?.fields;
+      expect(ftFieldsOf(uniprotRequests()[0]!)).toEqual([]);
+
+      const listForms: AnnotationIncludeClass[][] = [['domains'], ['domains', 'domains']];
+      for (const include of listForms) {
+        http.reset();
+        routeP04637();
+        const result = await runToolContract(getAnnotations, { uniprot: 'P04637', include });
+        expect(uniprotRequests()[0]?.fields).toBe(baseFields);
+        expect(interproRequests()).toHaveLength(2);
+        expect(result.structuredContent).toEqual(baseline.structuredContent);
+        expect(result.content).toEqual(baseline.content);
+      }
+    });
+
+    it('pages only selected classes with independent offsets, limit, notices, and attribution', async () => {
+      routeP04637();
+      const result = await runToolContract(getAnnotations, {
+        uniprot: 'P04637',
+        include: ['domains', 'variants'],
+        limit: 1,
+        variants_offset: 1,
+        domains_offset: 5,
+      });
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        variants: [{ featureId: 'VAR_044544' }],
+        variantsTotal: 3,
+        domains: [],
+        domainsTotal: 2,
+        truncated: true,
+        notice:
+          'Showing 1 of 3 variants at offset 1; continue with variants_offset: 2. No domains at offset 5 (total 2); use a lower domains_offset, such as 0.',
+      });
+      expect(result.structuredContent).not.toHaveProperty('features');
+      expect(textOf(result)).not.toContain('features');
+      expect(textOf(result)).toContain('Variants (1 of 3)');
+      expect(textOf(result)).toContain('InterPro domains (0 of 2)');
+    });
+
+    it('withholds GO attribution when a returned InterPro domain has null go_terms under list include', async () => {
+      http.route(
+        {
+          match: on('uniprot.test', '/uniprotkb/P04637'),
+          respond: Response.json({ ...P04637_BASE, features: P04637_VARIANTS }),
+        },
+        { match: on('interpro.test', '/protein/UniProt/P04637/'), respond: proteinRecord(1) },
+        {
+          match: on('interpro.test', '/entry/interpro/protein/UniProt/P04637/'),
+          respond: Response.json({
+            ...P04637_INTERPRO_ENTRIES,
+            count: 1,
+            results: [P04637_INTERPRO_ENTRIES.results[1]],
+          }),
+        },
+      );
+      const result = await runToolContract(getAnnotations, {
+        uniprot: 'P04637',
+        include: ['domains', 'variants'],
+      });
+      const out = result.structuredContent as { attribution: Array<{ source: string }> };
+      expect(out.attribution.map((a) => a.source)).toEqual(['UniProt', 'InterPro']);
+    });
+
+    it('combines pdb_id + chain with list include ["domains", "variants"]', async () => {
+      resolveUniprotEntities.mockResolvedValue(xrefs4hhb);
+      http.route(
+        {
+          match: on('uniprot.test', '/uniprotkb/P68871'),
+          respond: Response.json({ ...P69905_ENTRY, primaryAccession: 'P68871', features: [] }),
+        },
+        { match: on('interpro.test', '/protein/UniProt/P68871/'), respond: proteinRecord(1) },
+        {
+          match: on('interpro.test', '/entry/interpro/protein/UniProt/P68871/'),
+          respond: entriesPage('P68871', ['IPR009050']),
+        },
+      );
+      const result = await runToolContract(getAnnotations, {
+        pdb_id: '4HHB',
+        chain: 'B',
+        include: ['domains', 'variants'],
+      });
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        accession: 'P68871',
+        resolvedFrom: '4HHB',
+        variants: [],
+        variantsTotal: 0,
+        domains: [{ accession: 'IPR009050' }],
+        domainsTotal: 1,
+        notice: 'No variants present.',
+      });
+      expect(result.structuredContent).not.toHaveProperty('ambiguity');
+      expect(result.structuredContent).not.toHaveProperty('features');
+      expect(ftFieldsOf(uniprotRequests()[0]!)).toEqual(['ft_variant']);
+    });
+
+    it('combines entry name HBA_HUMAN with ["features", "variants"] making 0 InterPro calls', async () => {
+      http.route(
+        {
+          match: on('uniprot.test', '/uniprotkb/HBA_HUMAN'),
+          respond: () =>
+            new Response(null, {
+              status: 303,
+              headers: { location: '/uniprotkb/P69905?from=HBA_HUMAN' },
+            }),
+        },
+        { match: on('uniprot.test', '/uniprotkb/P69905'), respond: P69905_BY_FIELDS },
+      );
+      const result = await runToolContract(getAnnotations, {
+        uniprot: 'HBA_HUMAN',
+        include: ['features', 'variants'],
+      });
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        accession: 'P69905',
+        featuresTotal: 2,
+        variantsTotal: 0,
+      });
+      expect(result.structuredContent).not.toHaveProperty('domains');
+      expect(interproRequests()).toHaveLength(0);
+      expect(ftFieldsOf(uniprotRequests()[1]!)).toEqual(
+        expect.arrayContaining(['ft_domain', 'ft_variant']),
+      );
+    });
+
+    it('handles merged and demerged accessions under list include with proper InterPro lifecycle', async () => {
+      http.route(
+        { match: on('uniprot.test', '/uniprotkb/Q1HDT5'), respond: REDIRECT_Q1HDT5 },
+        { match: on('uniprot.test', '/uniprotkb/P69905'), respond: P69905_BY_FIELDS },
+        { match: on('interpro.test', '/protein/UniProt/Q1HDT5/'), respond: heldOpen },
+        { match: on('interpro.test', '/protein/UniProt/P69905/'), respond: proteinRecord(1) },
+        {
+          match: on('interpro.test', '/entry/interpro/protein/UniProt/P69905/'),
+          respond: entriesPage('P69905', ['IPR002338']),
+        },
+      );
+      const merged = await runToolContract(getAnnotations, {
+        uniprot: 'Q1HDT5',
+        include: ['domains', 'variants'],
+      });
+      expect(merged.isError).not.toBe(true);
+      expect(merged.structuredContent).toMatchObject({
+        accession: 'P69905',
+        domains: [{ accession: 'IPR002338' }],
+        variantsTotal: 0,
+        notice:
+          'Q1HDT5 was merged into P69905 in UniProtKB; this answer is for P69905. No variants present.',
+      });
+      expect(merged.structuredContent).not.toHaveProperty('features');
+      expect(abortedPaths).toEqual(['/protein/UniProt/Q1HDT5/']);
+      expect(interproCalls).toEqual([
+        { accession: 'Q1HDT5', settled: true },
+        { accession: 'P69905', settled: true },
+      ]);
+
+      http.reset();
+      interproCalls = [];
+      abortedPaths = [];
+      http.route({
+        match: on('uniprot.test', '/uniprotkb/P62988'),
+        respond: Response.json(DEMERGED_P62988),
+      });
+      const demerged = (await runToolContract(getAnnotations, {
+        uniprot: 'P62988',
+        include: ['features', 'variants'],
+      })) as ContractError;
+      expect(demerged.isError).toBe(true);
+      expect(demerged.structuredContent.error.data.reason).toBe('inactive_accession');
+      expect(interproRequests()).toHaveLength(0);
+    });
+  });
+});
+
+describe('protein_get_annotations uniprot aliases (#115)', () => {
+  type AliasResult = {
+    isError?: boolean;
+    structuredContent: {
+      accession?: string;
+      features?: unknown[];
+      variants?: unknown[];
+      domains?: unknown[];
+      error?: {
+        code: number;
+        message?: string;
+        data: { reason?: string; recovery?: { hint: string } };
+      };
+    };
+    content: Array<{ type: string; text: string }>;
+  };
+
+  const call = async (args: Record<string, unknown>) =>
+    (await runToolContract(getAnnotations, args as never)) as AliasResult;
+
+  const ALIASES = [
+    'uniprot_id',
+    'uniprotId',
+    'uniprot_accession',
+    'uniprotAccession',
+    'accession',
+  ] as const;
+
+  it.each(ALIASES)(
+    'accepts %s with identical structuredContent and content[] to uniprot',
+    async (alias) => {
+      getEntry.mockResolvedValue(entry());
+      getInterPro.mockResolvedValue(memberships([interProDomain()]));
+
+      const canonical = await call({ uniprot: 'P69905' });
+      const aliased = await call({ [alias]: 'P69905' });
+
+      expect(canonical.isError).toBeFalsy();
+      expect(aliased.isError).toBeFalsy();
+      expect(aliased.structuredContent).toEqual(canonical.structuredContent);
+      expect(aliased.content).toEqual(canonical.content);
+      expect(getEntry.mock.calls.map(([acc]) => acc)).toEqual(['P69905', 'P69905']);
+      expect(getInterPro.mock.calls.map(([acc]) => acc)).toEqual(['P69905', 'P69905']);
+    },
+  );
+
+  it('combines uniprotAccession with list include ["domains", "variants"] (#115, #116)', async () => {
+    getEntry.mockResolvedValue(entry({ accession: 'P04637', geneNames: ['TP53'] }));
+    getInterPro.mockResolvedValue(memberships([interProDomain()]));
+
+    const canonical = await call({ uniprot: 'P04637', include: ['domains', 'variants'] });
+    const aliased = await call({ uniprotAccession: 'P04637', include: ['domains', 'variants'] });
+
+    expect(canonical.isError).toBeFalsy();
+    expect(aliased.isError).toBeFalsy();
+    expect(aliased.structuredContent).toEqual(canonical.structuredContent);
+    expect(aliased.content).toEqual(canonical.content);
+    expect(aliased.structuredContent.domains).toHaveLength(1);
+    expect(aliased.structuredContent.variants).toHaveLength(1);
+    expect(aliased.structuredContent).not.toHaveProperty('features');
+  });
+
+  it('still fails invalid_accession when a PDB ID is sent via accession', async () => {
+    const canonical = await call({ uniprot: '4HHB' });
+    const aliased = await call({ accession: '4HHB' });
+
+    expect(aliased.isError).toBe(true);
+    expect(aliased.structuredContent.error).toMatchObject({
+      code: JsonRpcErrorCode.InvalidParams,
+      message: canonical.structuredContent.error?.message,
+      data: {
+        reason: 'invalid_accession',
+        recovery: canonical.structuredContent.error?.data.recovery,
+      },
+    });
+    expect(getEntry).not.toHaveBeenCalled();
+    expect(resolveUniprotEntities).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      { uniprot: 'P69905', uniprot_id: 'P68871' },
+      'uniprot_id',
+      'uniprot_id is an alias of uniprot; send one of them, not both.',
+    ],
+    [
+      { uniprot: 'P69905', accession: 'P68871' },
+      'accession',
+      'accession is an alias of uniprot; send one of them, not both.',
+    ],
+    [
+      { uniprot_id: 'P69905', accession: 'P68871' },
+      'accession',
+      'uniprot_id and accession are aliases of uniprot; send one of them, not both. Validated uniprot_id as uniprot.',
+    ],
+    [
+      { uniprot_accession: 'P69905', uniprotAccession: 'P68871' },
+      'uniprotAccession',
+      'uniprot_accession and uniprotAccession are aliases of uniprot; send one of them, not both. Validated uniprot_accession as uniprot.',
+    ],
+  ])(
+    'rejects alias conflict %j with -32602 and collision hint',
+    async (args, rejectedKey, hint) => {
+      const result = await call(args);
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent.error).toMatchObject({
+        code: -32602,
+        message: expect.stringContaining(`Unrecognized key: "${rejectedKey}"`),
+        data: { recovery: { hint } },
+      });
+      expect(textOf(result)).toContain(hint);
+      expect(getEntry).not.toHaveBeenCalled();
+      expect(getInterPro).not.toHaveBeenCalled();
+    },
+  );
+
+  it('leaves the advertised tools/list input schema unchanged', () => {
+    const schema = z.toJSONSchema(getAnnotations.input, { io: 'input' }) as {
+      additionalProperties?: unknown;
+      properties: Record<string, unknown>;
+    };
+    expect(schema.additionalProperties).toBe(false);
+    expect(schema.properties).toHaveProperty('uniprot');
+    for (const alias of ALIASES) expect(schema.properties).not.toHaveProperty(alias);
   });
 });

@@ -316,18 +316,35 @@ export interface PolymerLigand {
 }
 
 /**
+ * A bound non-polymer component carrying a BIRD ID (`prd_id`), pairing the
+ * BIRD ID with its selectable CCD component ID (`compId`).
+ */
+export interface NonpolymerBirdComponent {
+  /** CCD component ID (e.g. `QUI`, `0G6`) selectable in `binding_site`. */
+  compId: string;
+  /** BIRD ID (e.g. `PRD_000491`). */
+  prdId: string;
+}
+
+/**
  * An entry's binding sites, read from one GraphQL response:
  * - `found` — the ligand instances (of the requested component, when one is
  *   named) with pocket contacts, in paging order;
  * - `no_contacts` — no such instance has contacts; `heldComponents` names every
- *   bound non-polymer component the entry holds and `polymerLigands` its BIRD
- *   polymer entities, each in entity-number order;
+ *   bound non-polymer component the entry holds, `nonpolymerBirdComponents`
+ *   maps bound non-polymer components carrying a BIRD ID (deduplicated), and
+ *   `polymerLigands` names its BIRD polymer entities, each in entity-number order;
  * - `entry_not_found` — RCSB has no current entry under the ID (obsoleted,
  *   unreleased, or never assigned: the response does not say which).
  */
 export type EntryBindingSites =
   | { kind: 'found'; sites: BindingSite[] }
-  | { heldComponents: string[]; kind: 'no_contacts'; polymerLigands: PolymerLigand[] }
+  | {
+      heldComponents: string[];
+      kind: 'no_contacts';
+      nonpolymerBirdComponents: NonpolymerBirdComponent[];
+      polymerLigands: PolymerLigand[];
+    }
   | { kind: 'entry_not_found' };
 
 /** Candidate chemical components for a name or formula search. */

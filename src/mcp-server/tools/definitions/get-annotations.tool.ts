@@ -32,8 +32,11 @@ import {
   getUniProtService,
   inactiveAccessionError,
   mergedAccessionNotice,
+  resolveAnnotationInclude,
 } from '@/services/uniprot/uniprot-service.js';
 import { attributionSchema, renderAttribution } from './_schemas.js';
+
+const annotationIncludeClassSchema = z.enum(['features', 'domains', 'variants', 'all']);
 
 const featureSchema = z
   .object({
@@ -212,10 +215,16 @@ export const getAnnotations = tool('protein_get_annotations', {
         'Author chain ID (auth_asym_id, e.g. "A") that disambiguates a multi-chain PDB entry to a specific UniProt accession. Case-sensitive — must match the author chain ID exactly (large structures can carry distinct "A" and "a" chains). Only applies with pdb_id; ignored when uniprot is supplied directly. See polymerEntities[].authAsymIds in the pdb://{entry_id} resource for an entry\'s author chain IDs.',
       ),
     include: z
-      .enum(['features', 'domains', 'variants', 'all'])
+      .union([
+        annotationIncludeClassSchema.describe('Single annotation class or "all".'),
+        z
+          .array(annotationIncludeClassSchema)
+          .min(1)
+          .describe('Non-empty list of annotation classes.'),
+      ])
       .default('all')
       .describe(
-        'Which annotation classes to fetch: features, domains (InterPro), variants, or all.',
+        'Annotation classes to fetch: "features", "domains" (InterPro), "variants", "all", or a non-empty list of them.',
       ),
     limit: z
       .number()
@@ -247,6 +256,14 @@ export const getAnnotations = tool('protein_get_annotations', {
         'Zero-based offset into InterPro memberships; independent of features and variants.',
       ),
   }),
+  // Common UniProt names and the accession / uniprotAccession keys sibling results emit.
+  inputAliases: {
+    uniprot_id: 'uniprot',
+    uniprotId: 'uniprot',
+    uniprot_accession: 'uniprot',
+    uniprotAccession: 'uniprot',
+    accession: 'uniprot',
+  },
 
   output: z.object({
     accession: z
@@ -334,10 +351,12 @@ export const getAnnotations = tool('protein_get_annotations', {
       throw ctx.fail('invalid_accession', `"${requested}" is not a valid UniProt accession.`);
     }
 
-    const include = input.include as AnnotationInclude;
-    const wantFeatures = include === 'features' || include === 'all';
-    const wantVariants = include === 'variants' || include === 'all';
-    const wantInterPro = include === 'domains' || include === 'all';
+    const include: AnnotationInclude = input.include;
+    const {
+      features: wantFeatures,
+      variants: wantVariants,
+      domains: wantInterPro,
+    } = resolveAnnotationInclude(include);
 
     // One budget across the PDB lookup, the UniProt entry, and every InterPro page.
     const { entry, memberships, resolvedFrom, ambiguity } = await withCallBudget(

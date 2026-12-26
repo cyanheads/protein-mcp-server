@@ -23,7 +23,7 @@
  * @module tests/tools/find-similar.tool.test
  */
 
-import type { z } from '@cyanheads/mcp-ts-core';
+import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import {
   createFetchMock,
@@ -3021,5 +3021,169 @@ describe('protein_find_similar — one call budget across chained requests', () 
     expect(foldseekSearch.mock.calls[0]?.[0]).toMatchObject({
       timeoutMs: Math.max(0, asyncPollTimeoutMs - 12_000),
     });
+  });
+});
+
+describe('protein_find_similar uniprot aliases (#115)', () => {
+  type AliasResult = {
+    isError?: boolean;
+    structuredContent: {
+      by?: string;
+      status?: string;
+      hits?: Array<{ id?: string }>;
+      error?: {
+        code: number;
+        message?: string;
+        data: { reason?: string; recovery?: { hint: string } };
+      };
+    };
+    content: Array<{ type: string; text: string }>;
+  };
+
+  const call = async (args: Record<string, unknown>) =>
+    (await runToolContract(findSimilar, args as never)) as AliasResult;
+
+  const textOf = (result: AliasResult) => result.content.map((b) => b.text).join('\n');
+  const ALIASES = [
+    'uniprot_id',
+    'uniprotId',
+    'uniprot_accession',
+    'uniprotAccession',
+    'accession',
+  ] as const;
+
+  it.each(ALIASES)(
+    'by:sequence accepts %s with identical structuredContent and content[] to uniprot',
+    async (alias) => {
+      getUniProtSequence.mockResolvedValue({
+        accession: 'P69905',
+        sequence: 'MVLSPADKTNVKAAWGKVGAHAGEYGAEALERMFLSFPTTKTYFPHFDLSH',
+      });
+      searchSequence.mockResolvedValue({
+        total: 1,
+        queryLength: 51,
+        hits: [{ id: '4HHB_1', score: 1, identity: 1, evalue: 1e-40, bitscore: 210 }],
+      });
+      getEntries.mockResolvedValue([
+        {
+          id: '4HHB',
+          title: 'The crystal structure of human deoxyhaemoglobin',
+          polymerEntities: [{ entityId: '4HHB_1', organisms: ['Homo sapiens'] }],
+        },
+      ]);
+
+      const canonical = await call({ by: 'sequence', uniprot: 'P69905', limit: 2 });
+      const aliased = await call({ by: 'sequence', [alias]: 'P69905', limit: 2 });
+
+      expect(canonical.isError).toBeFalsy();
+      expect(aliased.isError).toBeFalsy();
+      expect(aliased.structuredContent).toEqual(canonical.structuredContent);
+      expect(aliased.content).toEqual(canonical.content);
+      expect(getUniProtSequence.mock.calls.map(([acc]) => acc)).toEqual(['P69905', 'P69905']);
+    },
+  );
+
+  it.each(ALIASES)(
+    'by:structure accepts %s with identical structuredContent and content[] to uniprot',
+    async (alias) => {
+      findPrediction.mockResolvedValue({
+        kind: 'found',
+        model: {
+          uniprotAccession: 'P69905',
+          pdbUrl: 'https://alphafold.test/files/AF-P69905-F1-model_v6.pdb',
+        },
+      });
+      serveCoordinates('ATOM      1  N   MET A   1');
+      foldseekSearch.mockResolvedValue({
+        status: 'complete',
+        ticketId: 'tkt-alias',
+        query: 0,
+        queryCount: 1,
+        total: 1,
+        hits: [
+          {
+            id: '4HHB',
+            target: '4hhb.cif.gz_A',
+            source: 'experimental',
+            score: 250,
+            database: 'pdb100',
+          },
+        ],
+      });
+
+      const canonical = await call({ by: 'structure', uniprot: 'P69905', limit: 2 });
+      const aliased = await call({ by: 'structure', [alias]: 'P69905', limit: 2 });
+
+      expect(canonical.isError).toBeFalsy();
+      expect(aliased.isError).toBeFalsy();
+      expect(aliased.structuredContent).toEqual(canonical.structuredContent);
+      expect(aliased.content).toEqual(canonical.content);
+      expect(findPrediction.mock.calls.map(([acc]) => acc)).toEqual(['P69905', 'P69905']);
+    },
+  );
+
+  it.each(['sequence', 'structure'] as const)(
+    'by:%s still fails invalid_accession when a PDB ID is sent via accession',
+    async (by) => {
+      const canonical = await call({ by, uniprot: '4HHB' });
+      const aliased = await call({ by, accession: '4HHB' });
+
+      expect(aliased.isError).toBe(true);
+      expect(aliased.structuredContent.error).toMatchObject({
+        code: JsonRpcErrorCode.InvalidParams,
+        message: canonical.structuredContent.error?.message,
+        data: {
+          reason: 'invalid_accession',
+          recovery: canonical.structuredContent.error?.data.recovery,
+        },
+      });
+      expect(getUniProtSequence).not.toHaveBeenCalled();
+      expect(findPrediction).not.toHaveBeenCalled();
+      expect(searchSequence).not.toHaveBeenCalled();
+      expect(foldseekSearch).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    [
+      { by: 'sequence', uniprot: 'P69905', uniprot_id: 'P68871' },
+      'uniprot_id',
+      'uniprot_id is an alias of uniprot; send one of them, not both.',
+    ],
+    [
+      { by: 'sequence', uniprot_id: 'P69905', accession: 'P68871' },
+      'accession',
+      'uniprot_id and accession are aliases of uniprot; send one of them, not both. Validated uniprot_id as uniprot.',
+    ],
+    [
+      { by: 'structure', uniprot_accession: 'P69905', uniprotAccession: 'P68871' },
+      'uniprotAccession',
+      'uniprot_accession and uniprotAccession are aliases of uniprot; send one of them, not both. Validated uniprot_accession as uniprot.',
+    ],
+  ])(
+    'rejects alias conflict %j with -32602 and collision hint',
+    async (args, rejectedKey, hint) => {
+      const result = await call(args);
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent.error).toMatchObject({
+        code: -32602,
+        message: expect.stringContaining(`Unrecognized key: "${rejectedKey}"`),
+        data: { recovery: { hint } },
+      });
+      expect(textOf(result)).toContain(hint);
+      expect(getUniProtSequence).not.toHaveBeenCalled();
+      expect(findPrediction).not.toHaveBeenCalled();
+    },
+  );
+
+  it('leaves the advertised tools/list input schema unchanged', () => {
+    const schema = z.toJSONSchema(findSimilar.input, { io: 'input' }) as {
+      additionalProperties?: unknown;
+      properties: Record<string, unknown>;
+    };
+    expect(schema.additionalProperties).toBe(false);
+    expect(schema.properties).toHaveProperty('uniprot');
+    for (const alias of ALIASES) expect(schema.properties).not.toHaveProperty(alias);
   });
 });

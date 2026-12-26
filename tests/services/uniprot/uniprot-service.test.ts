@@ -340,6 +340,115 @@ describe('UniProtService.getEntry', () => {
     );
   });
 
+  it.each([
+    ['["domains"]', ['domains'], []],
+    ['["domains", "domains"]', ['domains', 'domains'], []],
+    ['["domains", "variants"]', ['domains', 'variants'], ['ft_variant']],
+    [
+      '["features", "domains"]',
+      ['features', 'domains'],
+      [...ORIGINAL_FEATURE_FIELDS, ...ADDED_FEATURE_FIELDS],
+    ],
+    [
+      '["features", "variants"]',
+      ['features', 'variants'],
+      [...ORIGINAL_FEATURE_FIELDS, ...ADDED_FEATURE_FIELDS, 'ft_variant'],
+    ],
+    [
+      '["features", "all"]',
+      ['features', 'all'],
+      [...ORIGINAL_FEATURE_FIELDS, ...ADDED_FEATURE_FIELDS, 'ft_variant'],
+    ],
+  ] as const)(
+    'selects scoped UniProt fields for array include %s (#116)',
+    async (_label, include, expectedFtFields) => {
+      fetchJsonMock.mockResolvedValue(ENTRY);
+      await service().getEntry('P04637', include, createMockContext());
+      const fields = fieldsOf(fetchJsonMock.mock.calls[0]?.[0] as string);
+      expect(fields).toEqual(
+        expect.arrayContaining([
+          'accession',
+          'protein_name',
+          'gene_names',
+          'organism_name',
+          'cc_function',
+          'sequence',
+        ]),
+      );
+      expect(fields.filter((f) => f.startsWith('ft_')).sort()).toEqual(
+        [...expectedFtFields].sort(),
+      );
+      for (const excluded of EXCLUDED_FEATURE_FIELDS) expect(fields).not.toContain(excluded);
+    },
+  );
+
+  it('normalizes live-captured P04637 variants and forwards scoped array fields across a merge (#116)', async () => {
+    // Trimmed live UniProt capture for P04637 (TP53) with base fields + ft_variant.
+    const p04637Variants = {
+      entryType: 'UniProtKB reviewed (Swiss-Prot)',
+      primaryAccession: 'P04637',
+      organism: { scientificName: 'Homo sapiens', taxonId: 9606 },
+      proteinDescription: {
+        recommendedName: { fullName: { value: 'Cellular tumor antigen p53' } },
+      },
+      genes: [{ geneName: { value: 'TP53' } }],
+      sequence: { length: 393, value: 'MEEPQSDPSVEPPLSQETFSDLWKLLPENNVLSPLPSQAMDDLMLSPDDIEQW' },
+      features: [
+        {
+          type: 'Natural variant',
+          location: { start: { value: 5 }, end: { value: 5 } },
+          description: 'in a sporadic cancer; somatic mutation; abolishes strongly phosphorylation',
+          featureId: 'VAR_044543',
+          alternativeSequence: { originalSequence: 'Q', alternativeSequences: ['H'] },
+        },
+        {
+          type: 'Natural variant',
+          location: { start: { value: 6 }, end: { value: 6 } },
+          description: 'in a sporadic cancer; somatic mutation; reduces interaction with ZNF385A',
+          featureId: 'VAR_044544',
+          alternativeSequence: { originalSequence: 'S', alternativeSequences: ['L'] },
+        },
+      ],
+    };
+    http.route(
+      { match: on('uniprot.test', '/uniprotkb/P04637'), respond: Response.json(p04637Variants) },
+      { match: on('uniprot.test', '/uniprotkb/Q1HDT5'), respond: REDIRECT_Q1HDT5 },
+      { match: on('uniprot.test', '/uniprotkb/P69905'), respond: P69905_BY_FIELDS },
+    );
+
+    const out = await service().getEntry('P04637', ['domains', 'variants'], createMockContext());
+    expect(out).toMatchObject({
+      accession: 'P04637',
+      proteinName: 'Cellular tumor antigen p53',
+      geneNames: ['TP53'],
+      sequenceLength: 393,
+    });
+    expect(out?.features).toHaveLength(2);
+    expect(out?.features[0]).toMatchObject({
+      category: 'variant',
+      featureId: 'VAR_044543',
+      originalSequence: 'Q',
+      alternativeSequences: ['H'],
+    });
+    expect(fieldsOf(http.calls[0]?.request.url ?? '').filter((f) => f.startsWith('ft_'))).toEqual([
+      'ft_variant',
+    ]);
+
+    http.reset();
+    http.route(
+      { match: on('uniprot.test', '/uniprotkb/Q1HDT5'), respond: REDIRECT_Q1HDT5 },
+      { match: on('uniprot.test', '/uniprotkb/P69905'), respond: P69905_BY_FIELDS },
+    );
+    const merged = await service().getEntry('Q1HDT5', ['domains', 'variants'], createMockContext());
+    expect(merged).toMatchObject({ accession: 'P69905', mergedFrom: 'Q1HDT5' });
+    const made = requests();
+    expect(made.map((r) => r.path)).toEqual(['/uniprotkb/Q1HDT5', '/uniprotkb/P69905']);
+    expect(made[1]?.fields).toBe(made[0]?.fields);
+    expect(fieldsOf(http.calls[1]?.request.url ?? '').filter((f) => f.startsWith('ft_'))).toEqual([
+      'ft_variant',
+    ]);
+  });
+
   it('files every added feature type under features, never variants, with mutagenesis changes intact (#82)', async () => {
     // UniProt type labels for the added fields (P04637 / P00533 / P07203, UniProt 2026_03).
     const types = [

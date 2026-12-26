@@ -28,8 +28,28 @@ import {
   isUniProtEntryName,
 } from '../shared/identifiers.js';
 
-/** Which annotation classes to fetch. */
-export type AnnotationInclude = 'features' | 'domains' | 'variants' | 'all';
+/** One selectable annotation class, or `'all'` for every class. */
+export type AnnotationIncludeClass = 'features' | 'domains' | 'variants' | 'all';
+
+/** Which annotation classes to fetch — one class, `'all'`, or a list of them. */
+export type AnnotationInclude = AnnotationIncludeClass | readonly AnnotationIncludeClass[];
+
+/** Expand a single or list `include` scope into per-class flags (duplicates and `'all'` folded). */
+export function resolveAnnotationInclude(include: AnnotationInclude): {
+  features: boolean;
+  domains: boolean;
+  variants: boolean;
+} {
+  const selected = new Set<AnnotationIncludeClass>(
+    typeof include === 'string' ? [include] : include,
+  );
+  const all = selected.has('all');
+  return {
+    features: all || selected.has('features'),
+    domains: all || selected.has('domains'),
+    variants: all || selected.has('variants'),
+  };
+}
 
 /** A positional sequence feature (domain, binding site, PTM, or variant). */
 export interface SequenceFeature {
@@ -208,9 +228,10 @@ export class UniProtService {
     include: AnnotationInclude,
     ctx: Context,
   ): Promise<UniProtEntry | null> {
+    const { features: wantFeatures, variants: wantVariants } = resolveAnnotationInclude(include);
     const fields = [...BASE_FIELDS];
-    if (include === 'features' || include === 'all') fields.push(...FEATURE_FIELDS);
-    if (include === 'variants' || include === 'all') fields.push(...VARIANT_FIELDS);
+    if (wantFeatures) fields.push(...FEATURE_FIELDS);
+    if (wantVariants) fields.push(...VARIANT_FIELDS);
     const live = await this.liveEntry(accession, fields, 'UniProtService.getEntry', ctx);
     if (!live) return null;
     return {

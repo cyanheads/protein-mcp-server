@@ -1538,6 +1538,7 @@ describe('protein_track_ligands — binding_site', () => {
       error: {
         message: string;
         data: {
+          birdComponents?: string[];
           heldComponents?: string[];
           polymerLigands?: Array<{
             entityId: string;
@@ -1575,6 +1576,7 @@ describe('protein_track_ligands — binding_site', () => {
     getBindingSites.mockResolvedValue({
       kind: 'no_contacts',
       heldComponents: ['HEM', 'PO4'],
+      nonpolymerBirdComponents: [],
       polymerLigands: [],
     });
     const { error, hint, text } = await miss({ pdb_id: '4hhb', comp_id: 'atp' });
@@ -1582,6 +1584,7 @@ describe('protein_track_ligands — binding_site', () => {
     expect(getBindingSites).toHaveBeenCalledWith('4hhb', 'ATP', expect.anything());
     expect(error.message).toBe('4HHB holds bound HEM, PO4; none is ATP.');
     expect(error.data).toMatchObject({ heldComponents: ['HEM', 'PO4'], polymerLigands: [] });
+    expect(error.data).not.toHaveProperty('birdComponents');
     expect(hint).toBe(
       'Pass one of HEM, PO4 as comp_id, or omit comp_id to list every ligand with pocket contacts.',
     );
@@ -1594,6 +1597,7 @@ describe('protein_track_ligands — binding_site', () => {
     getBindingSites.mockResolvedValue({
       kind: 'no_contacts',
       heldComponents: ['SO4', 'GOL'],
+      nonpolymerBirdComponents: [],
       polymerLigands: [],
     });
     const { error, hint } = await miss({ pdb_id: '1XYZ', comp_id: 'SO4' });
@@ -1609,6 +1613,7 @@ describe('protein_track_ligands — binding_site', () => {
     getBindingSites.mockResolvedValue({
       kind: 'no_contacts',
       heldComponents: ['SO4'],
+      nonpolymerBirdComponents: [],
       polymerLigands: [],
     });
     const { error, hint } = await miss({ pdb_id: '1XYZ' });
@@ -1622,7 +1627,12 @@ describe('protein_track_ligands — binding_site', () => {
     const polymerLigands = [
       { entityId: '1CWA_2', prdId: 'PRD_000142', authAsymIds: ['C'], description: 'CYCLOSPORIN A' },
     ];
-    getBindingSites.mockResolvedValue({ kind: 'no_contacts', heldComponents: [], polymerLigands });
+    getBindingSites.mockResolvedValue({
+      kind: 'no_contacts',
+      heldComponents: [],
+      nonpolymerBirdComponents: [],
+      polymerLigands,
+    });
     const { error, hint, text } = await miss({ pdb_id: '1CWA' });
 
     expect(error.message).toBe(
@@ -1639,29 +1649,191 @@ describe('protein_track_ligands — binding_site', () => {
   });
 
   it.each([
-    ['1CWA', 'PRD_000142', []],
-    ['1PFE', 'PRD_000491', ['CL', 'QUI']],
+    ['PRD_000491', '1PFE', 'QUI'],
+    [' prd_000491 ', '1PFE', 'QUI'],
   ] as const)(
-    'explains a BIRD selector miss without denying its presence in %s (#108)',
-    async (pdb_id, prdId, heldComponents) => {
-      const polymerLigands = [{ entityId: `${pdb_id}_2`, prdId }];
-      getBindingSites.mockResolvedValue({ kind: 'no_contacts', heldComponents, polymerLigands });
-      const { error, hint, text } = await miss({ pdb_id, comp_id: prdId.toLowerCase() });
-      expect(error.data).toMatchObject({ heldComponents, polymerLigands });
-      expect(error.message).toContain(`${pdb_id}_2`);
-      expect(error.message).not.toContain(`holds no ${prdId}`);
-      expect(hint).toContain('BIRD');
-      expect(hint).toContain('structures_with_ligand');
-      expect(hint).not.toContain('Pass one of CL, QUI');
+    'identifies the selectable non-polymer component QUI for mixed BIRD %s in %s without pointing to structures_with_ligand (#114)',
+    async (comp_id, pdb_id, expectedComp) => {
+      const heldComponents = ['CL', 'QUI'];
+      const polymerLigands = [
+        { entityId: '1PFE_2', prdId: 'PRD_000491', authAsymIds: ['B'], description: 'ECHINOMYCIN' },
+      ];
+      getBindingSites.mockResolvedValue({
+        kind: 'no_contacts',
+        heldComponents,
+        nonpolymerBirdComponents: [{ compId: 'QUI', prdId: 'PRD_000491' }],
+        polymerLigands,
+      });
+      const { error, hint, text } = await miss({ pdb_id, comp_id });
+      expect(error.data).toMatchObject({
+        heldComponents,
+        polymerLigands,
+        birdComponents: [expectedComp],
+      });
+      expect(error.message).toContain(`its non-polymer component is ${expectedComp}`);
+      expect(error.message).toContain('1PFE holds bound CL, QUI.');
+      expect(error.message).toContain('1PFE_2 (ECHINOMYCIN; BIRD PRD_000491; chain B)');
+      expect(hint).toContain(`Pass ${expectedComp} as comp_id`);
+      expect(hint).not.toContain('structures_with_ligand');
+      expect(hint).not.toContain('CL');
       expect(text).toContain(error.message);
       expect(text).toContain(hint);
     },
   );
 
+  it('identifies the selectable non-polymer component 0G6 for nonpolymer-only BIRD PRD_000020 in 5JB9 (#114)', async () => {
+    const heldComponents = ['0G6', 'CA', 'DMS'];
+    getBindingSites.mockResolvedValue({
+      kind: 'no_contacts',
+      heldComponents,
+      nonpolymerBirdComponents: [{ compId: '0G6', prdId: 'PRD_000020' }],
+      polymerLigands: [],
+    });
+    const { error, hint, text } = await miss({ pdb_id: '5JB9', comp_id: 'PRD_000020' });
+    expect(error.data).toMatchObject({
+      heldComponents,
+      polymerLigands: [],
+      birdComponents: ['0G6'],
+    });
+    expect(error.message).toContain('its non-polymer component is 0G6');
+    expect(error.message).toContain('5JB9 holds bound 0G6, CA, DMS.');
+    expect(hint).toContain('Pass 0G6 as comp_id');
+    expect(hint).not.toContain('structures_with_ligand');
+    expect(hint).not.toContain('CA');
+    expect(hint).not.toContain('DMS');
+    expect(text).toContain(error.message);
+    expect(text).toContain(hint);
+  });
+
+  it('names multiple non-polymer components for one BIRD in entity-number order without other BIRDs (#114)', async () => {
+    const heldComponents = ['CL', 'AAA', 'BBB', 'CCC'];
+    getBindingSites.mockResolvedValue({
+      kind: 'no_contacts',
+      heldComponents,
+      nonpolymerBirdComponents: [
+        { compId: 'AAA', prdId: 'PRD_000099' },
+        { compId: 'BBB', prdId: 'PRD_000888' },
+        { compId: 'CCC', prdId: 'PRD_000099' },
+      ],
+      polymerLigands: [],
+    });
+    const { error, hint, text } = await miss({ pdb_id: '9ABC', comp_id: 'prd_000099' });
+    expect(error.data).toMatchObject({
+      heldComponents,
+      polymerLigands: [],
+      birdComponents: ['AAA', 'CCC'],
+    });
+    expect(error.message).toContain('its non-polymer components are AAA, CCC');
+    expect(hint).toContain('Pass one of AAA, CCC as comp_id');
+    expect(hint).not.toContain('BBB');
+    expect(hint).not.toContain('structures_with_ligand');
+    expect(text).toContain(error.message);
+    expect(text).toContain(hint);
+  });
+
+  it('explains a polymer-only BIRD miss (1CWA / PRD_000142) with polymer details and no non-polymer component (#114)', async () => {
+    const polymerLigands = [
+      { entityId: '1CWA_2', prdId: 'PRD_000142', authAsymIds: ['C'], description: 'CYCLOSPORIN A' },
+    ];
+    getBindingSites.mockResolvedValue({
+      kind: 'no_contacts',
+      heldComponents: [],
+      nonpolymerBirdComponents: [],
+      polymerLigands,
+    });
+    const { error, hint, text } = await miss({ pdb_id: '1CWA', comp_id: ' prd_000142 ' });
+    expect(error.data).toMatchObject({ heldComponents: [], polymerLigands });
+    expect(error.data).not.toHaveProperty('birdComponents');
+    expect(error.message).toContain('1CWA has no non-polymer component for PRD_000142');
+    expect(error.message).toContain('1CWA_2 (CYCLOSPORIN A; BIRD PRD_000142; chain C)');
+    expect(error.message).not.toContain('holds no PRD_000142');
+    expect(hint).toContain('non-polymer ligands only');
+    expect(hint).toContain('1CWA_2');
+    expect(hint).toContain('cannot report pocket contacts');
+    expect(hint).not.toContain('structures_with_ligand');
+    expect(text).toContain(error.message);
+    expect(text).toContain(hint);
+  });
+
+  it('points branched BIRD (5LSV / PRD_900001) and absent BIRD on another-BIRD entry (1PFE / PRD_000142) to structures_with_ligand (#114)', async () => {
+    getBindingSites.mockResolvedValueOnce({
+      kind: 'no_contacts',
+      heldComponents: ['NAG', 'ZN'],
+      nonpolymerBirdComponents: [],
+      polymerLigands: [],
+    });
+    const branched = await miss({ pdb_id: '5LSV', comp_id: 'PRD_900001' });
+    expect(branched.error.data).toMatchObject({
+      heldComponents: ['NAG', 'ZN'],
+      polymerLigands: [],
+    });
+    expect(branched.error.data).not.toHaveProperty('birdComponents');
+    expect(branched.error.message).toContain(
+      '5LSV has no non-polymer component matching PRD_900001',
+    );
+    expect(branched.error.message).toContain('5LSV holds bound NAG, ZN.');
+    expect(branched.hint).toContain('structures_with_ligand');
+    expect(branched.hint).toContain('birdEntities');
+    expect(branched.text).toContain(branched.error.message);
+    expect(branched.text).toContain(branched.hint);
+
+    // 1PFE holds PRD_000491 (QUI + 1PFE_2), NOT PRD_000142.
+    getBindingSites.mockClear();
+    const otherBirdPolymer = [
+      { entityId: '1PFE_2', prdId: 'PRD_000491', authAsymIds: ['B'], description: 'ECHINOMYCIN' },
+    ];
+    getBindingSites.mockResolvedValueOnce({
+      kind: 'no_contacts',
+      heldComponents: ['CL', 'QUI'],
+      nonpolymerBirdComponents: [{ compId: 'QUI', prdId: 'PRD_000491' }],
+      polymerLigands: otherBirdPolymer,
+    });
+    const absent = await miss({ pdb_id: '1PFE', comp_id: 'PRD_000142' });
+    expect(absent.error.data).toMatchObject({
+      heldComponents: ['CL', 'QUI'],
+      polymerLigands: otherBirdPolymer,
+    });
+    expect(absent.error.data).not.toHaveProperty('birdComponents');
+    expect(absent.error.message).toContain('1PFE has no non-polymer component matching PRD_000142');
+    expect(absent.error.message).toContain('1PFE_2 (ECHINOMYCIN; BIRD PRD_000491; chain B)');
+    expect(absent.hint).toContain('structures_with_ligand');
+    expect(absent.hint).toContain('birdEntities');
+    expect(absent.hint).not.toContain('Pass QUI as comp_id');
+  });
+
+  it('keeps non-BIRD CCD miss handling for PRD/PR/CL lookalikes on an entry with a BIRD (#105, #114)', async () => {
+    const polymerLigands = [
+      { entityId: '1PFE_2', prdId: 'PRD_000491', authAsymIds: ['B'], description: 'ECHINOMYCIN' },
+    ];
+    getBindingSites.mockResolvedValueOnce({
+      kind: 'no_contacts',
+      heldComponents: ['CL', 'QUI'],
+      nonpolymerBirdComponents: [{ compId: 'QUI', prdId: 'PRD_000491' }],
+      polymerLigands,
+    });
+    const prdLookalike = await miss({ pdb_id: '1PFE', comp_id: 'PRD' });
+    expect(prdLookalike.error.message).toContain('1PFE holds bound CL, QUI; none is PRD.');
+    expect(prdLookalike.hint).toContain('Pass one of CL, QUI as comp_id');
+    expect(prdLookalike.error.data).not.toHaveProperty('birdComponents');
+
+    getBindingSites.mockClear();
+    getBindingSites.mockResolvedValueOnce({
+      kind: 'no_contacts',
+      heldComponents: ['CL', 'QUI'],
+      nonpolymerBirdComponents: [{ compId: 'QUI', prdId: 'PRD_000491' }],
+      polymerLigands,
+    });
+    const heldCcd = await miss({ pdb_id: '1PFE', comp_id: 'CL' });
+    expect(heldCcd.error.message).toContain('RCSB reports no pocket contacts for CL');
+    expect(heldCcd.hint).toContain('Pass QUI as comp_id');
+    expect(heldCcd.error.data).not.toHaveProperty('birdComponents');
+  });
+
   it('names every polymer ligand and held component together, plural chains and a comp_id it lacks included (#105)', async () => {
     getBindingSites.mockResolvedValue({
       kind: 'no_contacts',
       heldComponents: ['CL'],
+      nonpolymerBirdComponents: [],
       polymerLigands: [
         {
           entityId: '173D_2',
@@ -1685,6 +1857,7 @@ describe('protein_track_ligands — binding_site', () => {
     getBindingSites.mockResolvedValue({
       kind: 'no_contacts',
       heldComponents: [],
+      nonpolymerBirdComponents: [],
       polymerLigands: [],
     });
     const { error, hint } = await miss({ pdb_id: '1CRN', comp_id: 'HEM' });
@@ -1719,6 +1892,7 @@ describe('protein_track_ligands — binding_site', () => {
     getBindingSites.mockResolvedValue({
       kind: 'no_contacts',
       heldComponents: [],
+      nonpolymerBirdComponents: [],
       polymerLigands: [],
     });
     const { error, hint, text } = await miss({ pdb_id: 'af_afp69905f1' });
@@ -1736,6 +1910,7 @@ describe('protein_track_ligands — binding_site', () => {
     getBindingSites.mockResolvedValue({
       kind: 'no_contacts',
       heldComponents: ['ZN'],
+      nonpolymerBirdComponents: [],
       polymerLigands: [],
     });
     const { error } = await miss({ pdb_id: 'MA_TEST1', comp_id: 'HEM' });
@@ -1899,5 +2074,186 @@ describe('protein_track_ligands — format', () => {
     expect(text).toContain('- 4HHB — 1.74 Å');
     // An entry without a resolution gets no bullet line (no meaningless score column).
     expect(text).not.toContain('score');
+  });
+});
+
+describe('protein_track_ligands comp_id aliases (#115)', () => {
+  type AliasResult = {
+    isError?: boolean;
+    structuredContent: {
+      mode?: string;
+      structures?: Array<{ id: string }>;
+      bindingSites?: Array<{ ligandCompId: string }>;
+      error?: {
+        code: number;
+        message?: string;
+        data: { reason?: string; recovery?: { hint: string }; birdComponents?: string[] };
+      };
+    };
+    content: Array<{ type: string; text: string }>;
+  };
+
+  const call = async (args: Record<string, unknown>) =>
+    (await runToolContract(trackLigands, args as never)) as AliasResult;
+
+  const textOf = (result: AliasResult) => result.content.map((b) => b.text).join('\n');
+
+  it.each(['compId', 'ligand_id', 'ligandId'])(
+    'structures_with_ligand accepts %s with identical structuredContent and content[] to comp_id',
+    async (alias) => {
+      searchByLigand.mockResolvedValue({ total: 1, hits: [{ id: '3K5V' }] });
+      getEntries.mockResolvedValue([
+        {
+          id: '3K5V',
+          title: 'ABL1 kinase with imatinib',
+          methods: ['X-RAY DIFFRACTION'],
+          resolution: 1.74,
+          ligands: [{ compId: 'STI', authAsymIds: ['A'] }],
+          polymerEntities: [
+            { entityId: '3K5V_1', description: 'Tyrosine-protein kinase ABL1', authAsymIds: ['A'] },
+          ],
+        },
+      ]);
+
+      const canonical = await call({ mode: 'structures_with_ligand', comp_id: 'STI', limit: 2 });
+      const aliased = await call({ mode: 'structures_with_ligand', [alias]: 'STI', limit: 2 });
+
+      expect(canonical.isError).toBeFalsy();
+      expect(aliased.isError).toBeFalsy();
+      expect(aliased.structuredContent).toEqual(canonical.structuredContent);
+      expect(aliased.content).toEqual(canonical.content);
+      expect(searchByLigand.mock.calls.map(([id]) => id)).toEqual(['STI', 'STI']);
+    },
+  );
+
+  it.each(['compId', 'ligand_id', 'ligandId'])(
+    'binding_site accepts %s with identical structuredContent and content[] to comp_id',
+    async (alias) => {
+      getBindingSites.mockResolvedValue({
+        kind: 'found',
+        sites: [
+          {
+            ligandCompId: 'HEM',
+            ligandAsymId: 'A',
+            ligandAuthSeqId: 142,
+            residues: [
+              {
+                residueCompId: 'HIS',
+                asymId: 'A',
+                seqId: 87,
+                authAsymId: 'A',
+                authSeqId: 87,
+                distance: 2.1,
+              },
+            ],
+          },
+        ],
+      });
+
+      const canonical = await call({ mode: 'binding_site', pdb_id: '4HHB', comp_id: 'HEM' });
+      const aliased = await call({ mode: 'binding_site', pdb_id: '4HHB', [alias]: 'HEM' });
+
+      expect(canonical.isError).toBeFalsy();
+      expect(aliased.isError).toBeFalsy();
+      expect(aliased.structuredContent).toEqual(canonical.structuredContent);
+      expect(aliased.content).toEqual(canonical.content);
+      expect(getBindingSites.mock.calls.map(([pdb, comp]) => [pdb, comp])).toEqual([
+        ['4HHB', 'HEM'],
+        ['4HHB', 'HEM'],
+      ]);
+    },
+  );
+
+  it('combines ligandId with BIRD ID handling in binding_site (#114, #115)', async () => {
+    getBindingSites.mockResolvedValue({
+      kind: 'no_contacts',
+      heldComponents: ['CL', 'QUI'],
+      polymerLigands: [
+        { entityId: '1PFE_2', prdId: 'PRD_000491', authAsymIds: ['B'], description: 'ECHINOMYCIN' },
+      ],
+      nonpolymerBirdComponents: [{ compId: 'QUI', prdId: 'PRD_000491' }],
+    });
+
+    const canonical = await call({ mode: 'binding_site', pdb_id: '1PFE', comp_id: 'PRD_000491' });
+    const aliased = await call({ mode: 'binding_site', pdb_id: '1PFE', ligandId: 'PRD_000491' });
+
+    expect(canonical.isError).toBe(true);
+    expect(aliased.isError).toBe(true);
+    expect(aliased.structuredContent.error).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      message: canonical.structuredContent.error?.message,
+      data: {
+        reason: 'not_found',
+        birdComponents: ['QUI'],
+        recovery: canonical.structuredContent.error?.data.recovery,
+      },
+    });
+    expect(textOf(aliased)).toContain('QUI');
+    expect(getBindingSites.mock.calls.map(([pdb, comp]) => [pdb, comp])).toEqual([
+      ['1PFE', 'PRD_000491'],
+      ['1PFE', 'PRD_000491'],
+    ]);
+  });
+
+  it.each([
+    [
+      { mode: 'structures_with_ligand', comp_id: 'STI', ligand_id: 'HEM' },
+      'ligand_id',
+      'ligand_id is an alias of comp_id; send one of them, not both.',
+    ],
+    [
+      { mode: 'structures_with_ligand', comp_id: 'STI', ligandId: 'HEM' },
+      'ligandId',
+      'ligandId is an alias of comp_id; send one of them, not both.',
+    ],
+    [
+      { mode: 'structures_with_ligand', ligand_id: 'STI', ligandId: 'HEM' },
+      'ligandId',
+      'ligand_id and ligandId are aliases of comp_id; send one of them, not both. Validated ligand_id as comp_id.',
+    ],
+    [
+      { mode: 'structures_with_ligand', compId: 'STI', ligand_id: 'HEM' },
+      'compId',
+      'compId and ligand_id are aliases of comp_id; send one of them, not both. Validated ligand_id as comp_id.',
+    ],
+  ])(
+    'rejects alias conflict %j with -32602 and collision hint',
+    async (args, rejectedKey, hint) => {
+      const result = await call(args);
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent.error).toMatchObject({
+        code: -32602,
+        message: expect.stringContaining(`Unrecognized key: "${rejectedKey}"`),
+        data: { recovery: { hint } },
+      });
+      expect(textOf(result)).toContain(hint);
+      expect(searchByLigand).not.toHaveBeenCalled();
+      expect(getBindingSites).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps bare "ligand" rejected as an unknown key', async () => {
+    const result = await call({ mode: 'structures_with_ligand', ligand: 'STI' });
+
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent.error).toMatchObject({
+      code: -32602,
+      message: expect.stringContaining('Unrecognized key: "ligand"'),
+    });
+    expect(result.structuredContent.error?.data.recovery?.hint).not.toContain('alias');
+    expect(searchByLigand).not.toHaveBeenCalled();
+  });
+
+  it('leaves the advertised tools/list input schema unchanged', () => {
+    const schema = z.toJSONSchema(trackLigands.input, { io: 'input' }) as {
+      additionalProperties?: unknown;
+      properties: Record<string, unknown>;
+    };
+    expect(schema.additionalProperties).toBe(false);
+    expect(schema.properties).toHaveProperty('comp_id');
+    for (const key of ['ligand_id', 'ligandId', 'compId', 'ligand']) {
+      expect(schema.properties).not.toHaveProperty(key);
+    }
   });
 });
